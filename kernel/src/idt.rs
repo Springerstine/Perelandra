@@ -7,7 +7,7 @@
 //! IF, the common stub runs `cli`, and the handler rejects a set IF. The
 //! bring-up check is two software breakpoints that both return.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::uart::{com1_dec, com1_log};
 use crate::x86;
@@ -19,11 +19,30 @@ const IST_MACHINE_CHECK: u8 = 3;
 
 static mut IDT: [Entry; IDT_LEN] = [Entry::empty(); IDT_LEN];
 static BREAKPOINT_HITS: AtomicU32 = AtomicU32::new(0);
+static DF_TEST: AtomicBool = AtomicBool::new(false);
+static DF_HITS: AtomicU32 = AtomicU32::new(0);
 
 core::arch::global_asm!(include_str!(concat!(env!("OUT_DIR"), "/isr_stubs.s")));
 
+core::arch::global_asm!(
+    r#"
+.section .text
+.global stack_overflow_df
+.global stack_overflow_df_done
+stack_overflow_df:
+    mov r11, rsp
+    mov rsp, rdi
+    push rax
+    ud2
+stack_overflow_df_done:
+    ret
+"#
+);
+
 unsafe extern "C" {
     static isr_addrs: [u64; IDT_LEN];
+    fn stack_overflow_df(bottom: u64);
+    static stack_overflow_df_done: u8;
 }
 
 #[repr(C, packed)]
@@ -83,6 +102,11 @@ struct Saved {
     _rax: u64,
     vector: u64,
     _error: u64,
+    rip: u64,
+    _cs: u64,
+    _rflags: u64,
+    rsp: u64,
+    _ss: u64,
 }
 
 pub fn init() -> Result<(), &'static str> {
@@ -137,6 +161,23 @@ pub fn init() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Switch to `stack_bottom` and push. That page is the first byte of a
+/// stack frame whose page below is unmapped, so the push faults, and the
+/// fault frame does not fit either. The CPU delivers #DF on the IST stack.
+pub fn overflow_df_test(stack_bottom: u64) -> Result<(), &'static str> {
+    DF_HITS.store(0, Ordering::Relaxed);
+    DF_TEST.store(true, Ordering::Release);
+    unsafe { stack_overflow_df(stack_bottom) };
+    let hits = DF_HITS.load(Ordering::Acquire);
+    com1_log("perelandra: stack overflow df ");
+    com1_dec(hits as u64);
+    com1_log("\n");
+    if hits != 1 || DF_TEST.load(Ordering::Acquire) {
+        return Err("stack overflow did not double-fault");
+    }
+    Ok(())
+}
+
 /// Common entry from every interrupt stub.
 #[unsafe(no_mangle)]
 extern "C" fn exception_entry(frame: *mut Saved) {
@@ -150,6 +191,18 @@ extern "C" fn exception_entry(frame: *mut Saved) {
     // SAFETY: the stub passes the register frame it just built on the
     // interrupt stack. The frame lives until `iretq`.
     let vector = unsafe { (*frame).vector };
+    if vector == 8 && DF_TEST.load(Ordering::Acquire) {
+        DF_TEST.store(false, Ordering::Release);
+        DF_HITS.fetch_add(1, Ordering::Release);
+        // r11 is the rsp from before the overflow. iretq lands on `ret`
+        // with that stack, which still holds this function's return address.
+        unsafe {
+            let safe = (*frame)._r11;
+            (*frame).rip = &raw const stack_overflow_df_done as u64;
+            (*frame).rsp = safe;
+        }
+        return;
+    }
     if vector == 3 {
         BREAKPOINT_HITS.fetch_add(1, Ordering::Release);
         // `exception_entry` returns `()`. Drop caller-saved rax so a stub

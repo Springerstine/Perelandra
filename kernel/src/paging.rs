@@ -3,9 +3,11 @@
 //! Kernel 4-level page tables.
 //!
 //! 4 KiB pages only. Kernel text is executable and not writable. Data is
-//! writable and not executable. One page at the start of usable RAM is left
-//! unmapped as a guard. This is the kernel address space; there is no
-//! per-process table yet.
+//! writable and not executable. `map_page` refuses a leaf that is both.
+//! Each kernel and IST stack is its own frame, with the page below left
+//! unmapped. CR0.WP and CR4.PGE are set and read back. One page at the
+//! start of usable RAM stays unmapped as well. This is the kernel address
+//! space; there is no per-process table yet.
 
 use crate::heap;
 use crate::limine_req::{self, MemRegion};
@@ -16,8 +18,14 @@ const PRESENT: u64 = 1;
 const WRITE: u64 = 1 << 1;
 const ACCESSED: u64 = 1 << 5;
 const DIRTY: u64 = 1 << 6;
+/// PTE global bit. Honoured only while CR4.PGE is set. User pages must
+/// leave this clear; a global mapping stays in the TLB across CR3 loads
+/// and has to be dropped with INVLPG.
+const GLOBAL: u64 = 1 << 8;
 const NX: u64 = 1 << 63;
 const ADDR: u64 = 0x000f_ffff_ffff_f000;
+const CR0_WP: u64 = 1 << 16;
+const CR4_PGE: u64 = 1 << 7;
 
 const USABLE: u64 = 0;
 const ACPI_RECLAIMABLE: u64 = 2;
@@ -28,9 +36,9 @@ const FRAMEBUFFER: u64 = 7;
 const RESERVED_MAPPED: u64 = 8;
 
 const TABLE: u64 = PRESENT | WRITE | ACCESSED;
-const RW: u64 = PRESENT | WRITE | ACCESSED | DIRTY | NX;
-const RX: u64 = PRESENT | ACCESSED;
-const RO: u64 = PRESENT | ACCESSED | NX;
+const RW: u64 = PRESENT | WRITE | ACCESSED | DIRTY | NX | GLOBAL;
+const RX: u64 = PRESENT | ACCESSED | GLOBAL;
+const RO: u64 = PRESENT | ACCESSED | NX | GLOBAL;
 
 const MAX_REGIONS: usize = 64;
 
@@ -45,6 +53,20 @@ unsafe extern "C" {
     static kernel_data_end: [u8; 0];
     static kernel_bss_start: [u8; 0];
     static kernel_bss_end: [u8; 0];
+    static kernel_guard_kernel: [u8; 0];
+    static kernel_stack_kernel: [u8; 0];
+    static kernel_guard_df: [u8; 0];
+    static kernel_stack_df: [u8; 0];
+    static kernel_guard_nmi: [u8; 0];
+    static kernel_stack_nmi: [u8; 0];
+    static kernel_guard_mc: [u8; 0];
+    static kernel_stack_mc: [u8; 0];
+    static kernel_stacks_end: [u8; 0];
+}
+
+/// Lowest byte of the kernel RSP0 stack. The page below it is unmapped.
+pub fn kernel_stack_bottom() -> u64 {
+    sym(&raw const kernel_stack_kernel)
 }
 
 struct Taken {
@@ -63,7 +85,7 @@ pub fn init() -> Result<(), &'static str> {
     enable_nx()?;
 
     let kernel_phys = phys_of(sym(&raw const kernel_req_start), hhdm)?;
-    let kernel_end = phys_of(sym(&raw const kernel_bss_end).wrapping_sub(1), hhdm)? + 1;
+    let kernel_end = phys_of(sym(&raw const kernel_stacks_end).wrapping_sub(1), hhdm)? + 1;
     let guard = first_usable_page(&regions[..count]).ok_or("no usable ram")?;
 
     let mut taken = Taken {
@@ -83,9 +105,12 @@ pub fn init() -> Result<(), &'static str> {
         &mut taken,
     )?;
     map_kernel(hhdm, pml4, guard, &mut taken, &regions[..count])?;
+    enable_wp();
+    enable_pge()?;
 
     // SAFETY: PML4 is an identity of the tables just built. Interrupts are
-    // still masked. The stack, GDT, and IDT stay mapped.
+    // still masked. The stack, GDT, and IDT stay mapped. WP and PGE are
+    // already set, so this load honours both.
     unsafe {
         core::arch::asm!(
             "mov cr3, {pml4}",
@@ -95,6 +120,8 @@ pub fn init() -> Result<(), &'static str> {
     }
 
     report(pml4, hhdm, guard)?;
+    reject_write_exec()?;
+    check_stacks(hhdm)?;
     heap::init(hhdm, &regions[..count], guard, &taken.spans[..taken.len])?;
     heap::round_trip()
 }
@@ -105,7 +132,9 @@ fn report(pml4: u64, hhdm: u64, guard: u64) -> Result<(), &'static str> {
     let cr4 = read_cr4();
     let efer = read_efer();
     let pg = (cr0 >> 31) & 1;
+    let wp = (cr0 >> 16) & 1;
     let pae = (cr4 >> 5) & 1;
+    let pge = (cr4 >> 7) & 1;
     let nx = (efer >> 11) & 1;
     let wx = write_xor_exec(hhdm);
     com1_log("perelandra: paging pg ");
@@ -114,12 +143,16 @@ fn report(pml4: u64, hhdm: u64, guard: u64) -> Result<(), &'static str> {
     com1_log(if pae == 1 { "1" } else { "0" });
     com1_log(" nx ");
     com1_log(if nx == 1 { "1" } else { "0" });
+    com1_log(" wp ");
+    com1_log(if wp == 1 { "1" } else { "0" });
+    com1_log(" pge ");
+    com1_log(if pge == 1 { "1" } else { "0" });
     com1_log(if wx { " wx ok cr3 " } else { " wx bad cr3 " });
     com1_hex_u64(cr3);
     com1_log(" guard ");
     com1_hex_u64(guard.wrapping_add(hhdm));
     com1_log("\n");
-    if pg != 1 || pae != 1 || nx != 1 || !wx || cr3 != pml4 {
+    if pg != 1 || pae != 1 || nx != 1 || wp != 1 || pge != 1 || !wx || cr3 != pml4 {
         return Err("paging mismatch");
     }
     Ok(())
@@ -151,7 +184,9 @@ fn map_ram(
         if !mapped_kind(region.kind) {
             continue;
         }
-        let mut phys = region.base & !(PAGE - 1);
+        let Some(mut phys) = limine_req::page_round_up(region.base) else {
+            continue;
+        };
         let end = (region.base.wrapping_add(region.length) + PAGE - 1) & !(PAGE - 1);
         while phys < end {
             let skip = phys == guard || (phys >= kernel_phys && phys < kernel_end);
@@ -232,6 +267,46 @@ fn map_kernel(
         guard,
         taken,
         regions,
+    )?;
+    map_sym(
+        &raw const kernel_stack_kernel,
+        &raw const kernel_guard_df,
+        RW,
+        hhdm,
+        pml4,
+        guard,
+        taken,
+        regions,
+    )?;
+    map_sym(
+        &raw const kernel_stack_df,
+        &raw const kernel_guard_nmi,
+        RW,
+        hhdm,
+        pml4,
+        guard,
+        taken,
+        regions,
+    )?;
+    map_sym(
+        &raw const kernel_stack_nmi,
+        &raw const kernel_guard_mc,
+        RW,
+        hhdm,
+        pml4,
+        guard,
+        taken,
+        regions,
+    )?;
+    map_sym(
+        &raw const kernel_stack_mc,
+        &raw const kernel_stacks_end,
+        RW,
+        hhdm,
+        pml4,
+        guard,
+        taken,
+        regions,
     )
 }
 
@@ -265,6 +340,9 @@ fn map_page(
     guard: u64,
     taken: &mut Taken,
 ) -> Result<(), &'static str> {
+    if flags & WRITE != 0 && flags & NX == 0 {
+        return Err("writable executable page");
+    }
     let mut table = pml4;
     for shift in [39u8, 30, 21] {
         let index = ((virt >> shift) & 0x1ff) as usize;
@@ -294,7 +372,9 @@ fn take_frame(regions: &[MemRegion], guard: u64, taken: &mut Taken) -> Result<u6
         if region.kind != USABLE {
             continue;
         }
-        let mut phys = region.base & !(PAGE - 1);
+        let Some(mut phys) = limine_req::page_round_up(region.base) else {
+            continue;
+        };
         let end = region.base.wrapping_add(region.length) & !(PAGE - 1);
         while phys + PAGE <= end {
             if phys != guard && !covers(taken, phys) {
@@ -329,10 +409,14 @@ fn note(taken: &mut Taken, phys: u64) -> Result<(), &'static str> {
 }
 
 fn first_usable_page(regions: &[MemRegion]) -> Option<u64> {
-    regions
-        .iter()
-        .find(|region| region.kind == USABLE && region.length >= PAGE * 2)
-        .map(|region| region.base & !(PAGE - 1))
+    regions.iter().find_map(|region| {
+        if region.kind != USABLE {
+            return None;
+        }
+        let start = limine_req::page_round_up(region.base)?;
+        let end = region.base.wrapping_add(region.length) & !(PAGE - 1);
+        (end.saturating_sub(start) >= PAGE * 2).then_some(start)
+    })
 }
 
 fn mapped_kind(kind: u64) -> bool {
@@ -382,6 +466,110 @@ fn leaf_flags(virt: u64, hhdm: u64) -> Option<u64> {
 
 fn sym(ptr: *const [u8; 0]) -> u64 {
     ptr as u64
+}
+
+fn reject_write_exec() -> Result<(), &'static str> {
+    // The leaf check returns before it walks, so the dummy addresses are unused.
+    match map_page(
+        0,
+        0,
+        0,
+        PRESENT | WRITE,
+        0,
+        &[],
+        0,
+        &mut Taken {
+            spans: [(0, 0); 8],
+            len: 0,
+        },
+    ) {
+        Err("writable executable page") => {
+            com1_log("perelandra: w+x rejected\n");
+            Ok(())
+        }
+        Ok(()) => Err("w+x was mapped"),
+        Err(err) => Err(err),
+    }
+}
+
+fn check_stacks(hhdm: u64) -> Result<(), &'static str> {
+    check_stack(
+        &raw const kernel_guard_kernel,
+        &raw const kernel_stack_kernel,
+        hhdm,
+    )?;
+    check_stack(&raw const kernel_guard_df, &raw const kernel_stack_df, hhdm)?;
+    check_stack(
+        &raw const kernel_guard_nmi,
+        &raw const kernel_stack_nmi,
+        hhdm,
+    )?;
+    check_stack(&raw const kernel_guard_mc, &raw const kernel_stack_mc, hhdm)?;
+    com1_log("perelandra: stack guards kernel ");
+    com1_hex_u64(sym(&raw const kernel_guard_kernel));
+    com1_log(" df ");
+    com1_hex_u64(sym(&raw const kernel_guard_df));
+    com1_log(" nmi ");
+    com1_hex_u64(sym(&raw const kernel_guard_nmi));
+    com1_log(" mc ");
+    com1_hex_u64(sym(&raw const kernel_guard_mc));
+    com1_log("\n");
+    Ok(())
+}
+
+fn check_stack(
+    guard: *const [u8; 0],
+    stack: *const [u8; 0],
+    hhdm: u64,
+) -> Result<(), &'static str> {
+    let guard = sym(guard);
+    let stack = sym(stack);
+    if stack != guard.wrapping_add(PAGE) || stack & (PAGE - 1) != 0 {
+        return Err("stack is not above its guard");
+    }
+    if leaf_flags(guard, hhdm).is_some() {
+        return Err("stack guard is mapped");
+    }
+    let leaf = leaf_flags(stack, hhdm).ok_or("stack is unmapped")?;
+    if leaf & PRESENT == 0 || leaf & WRITE == 0 || leaf & NX == 0 || leaf & GLOBAL == 0 {
+        return Err("stack flags");
+    }
+    Ok(())
+}
+
+fn enable_wp() {
+    unsafe {
+        core::arch::asm!(
+            "mov {tmp}, cr0",
+            "or {tmp}, {bit}",
+            "mov cr0, {tmp}",
+            bit = in(reg) CR0_WP,
+            tmp = out(reg) _,
+            options(nomem, nostack),
+        );
+    }
+}
+
+fn enable_pge() -> Result<(), &'static str> {
+    if !pge_supported() {
+        return Err("pge is not available");
+    }
+    unsafe {
+        core::arch::asm!(
+            "mov {tmp}, cr4",
+            "or {tmp}, {bit}",
+            "mov cr4, {tmp}",
+            bit = in(reg) CR4_PGE,
+            tmp = out(reg) _,
+            options(nomem, nostack),
+        );
+    }
+    Ok(())
+}
+
+fn pge_supported() -> bool {
+    let (_, edx) = cpuid(1);
+    edx & (1 << 13) != 0
 }
 
 fn enable_nx() -> Result<(), &'static str> {

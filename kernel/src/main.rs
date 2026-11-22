@@ -48,6 +48,20 @@ pub extern "C" fn _start() -> ! {
         x86::debug_exit(EXIT_FAIL);
     }
 
+    if let Err(err) = idt::overflow_df_test(paging::kernel_stack_bottom()) {
+        uart::com1_log("perelandra: stack ");
+        uart::com1_log(err);
+        uart::com1_log("\n");
+        x86::debug_exit(EXIT_FAIL);
+    }
+
+    if let Err(err) = limine_req::log_response_revisions() {
+        uart::com1_log("perelandra: limine ");
+        uart::com1_log(err);
+        uart::com1_log("\n");
+        x86::debug_exit(EXIT_FAIL);
+    }
+
     if let Err(err) = band::draw() {
         uart::com1_log("perelandra: band ");
         uart::com1_log(err);

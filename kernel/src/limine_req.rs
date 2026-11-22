@@ -5,9 +5,37 @@
 //! Limine 12.11.1 supports base revision 6, which is the current protocol
 //! revision (0 through 5 are deprecated). The bootloader zeroes the third
 //! word of the tag when it honours that revision.
+//!
+//! Every request the bootloader writes is a [`BootCell`]. Those statics are
+//! not immutable: a store to an immutable static would be undefined
+//! behaviour. Markers the bootloader only reads stay ordinary statics.
+//! Response revisions are read before any field that a later revision adds.
 
 /// Newest base revision implemented by Limine 12.11.1.
 pub const BASE_REVISION: u64 = 6;
+
+/// Memory Limine writes before `_start`.
+///
+/// `UnsafeCell` is what makes that store defined. `Sync` is sound because the
+/// write happens-before `_start` and, after that, only the BSP volatile-reads
+/// the cell. Nothing writes it again.
+#[repr(transparent)]
+struct BootCell<T>(core::cell::UnsafeCell<T>);
+
+// SAFETY: the bootloader is the only writer, and that write happens-before
+// `_start`. The BSP is the only reader afterwards, and it uses volatile raw
+// pointers, so there is no aliasing reference and no data race.
+unsafe impl<T: Send> Sync for BootCell<T> {}
+
+impl<T> BootCell<T> {
+    const fn new(value: T) -> Self {
+        Self(core::cell::UnsafeCell::new(value))
+    }
+
+    fn as_ptr(&self) -> *mut T {
+        self.0.get()
+    }
+}
 
 #[used]
 #[unsafe(link_section = ".limine_requests_start_marker")]
@@ -20,11 +48,12 @@ static START_MARKER: [u64; 4] = [
 
 #[used]
 #[unsafe(link_section = ".limine_requests")]
-static BASE_REVISION_TAG: [u64; 3] = [0xf9562b2d5c95a6c8, 0x6a7b384944536bdc, BASE_REVISION];
+static BASE_REVISION_TAG: BootCell<[u64; 3]> =
+    BootCell::new([0xf9562b2d5c95a6c8, 0x6a7b384944536bdc, BASE_REVISION]);
 
 #[used]
 #[unsafe(link_section = ".limine_requests")]
-static FRAMEBUFFER_REQUEST: FramebufferRequest = FramebufferRequest {
+static FRAMEBUFFER_REQUEST: BootCell<FramebufferRequest> = BootCell::new(FramebufferRequest {
     id: [
         0xc7b1dd30df4c8b88,
         0x0a82e883a194f07b,
@@ -33,11 +62,11 @@ static FRAMEBUFFER_REQUEST: FramebufferRequest = FramebufferRequest {
     ],
     revision: 0,
     response: 0,
-};
+});
 
 #[used]
 #[unsafe(link_section = ".limine_requests")]
-static HHDM_REQUEST: Request = Request {
+static HHDM_REQUEST: BootCell<Request> = BootCell::new(Request {
     id: [
         0xc7b1dd30df4c8b88,
         0x0a82e883a194f07b,
@@ -46,11 +75,11 @@ static HHDM_REQUEST: Request = Request {
     ],
     revision: 0,
     response: 0,
-};
+});
 
 #[used]
 #[unsafe(link_section = ".limine_requests")]
-static MEMMAP_REQUEST: Request = Request {
+static MEMMAP_REQUEST: BootCell<Request> = BootCell::new(Request {
     id: [
         0xc7b1dd30df4c8b88,
         0x0a82e883a194f07b,
@@ -59,7 +88,7 @@ static MEMMAP_REQUEST: Request = Request {
     ],
     revision: 0,
     response: 0,
-};
+});
 
 #[used]
 #[unsafe(link_section = ".limine_requests_end_marker")]
@@ -109,43 +138,90 @@ pub struct Framebuffer {
     pub upright_rotation: u64,
 }
 
+const _: () = assert!(core::mem::size_of::<BootCell<Request>>() == core::mem::size_of::<Request>());
+const _: () = assert!(core::mem::align_of::<BootCell<Request>>() == 8);
 const _: () = assert!(core::mem::size_of::<FramebufferResponse>() == 24);
 const _: () = assert!(core::mem::size_of::<Framebuffer>() == 88);
 const _: () = assert!(core::mem::offset_of!(Framebuffer, bpp) == 32);
 const _: () = assert!(core::mem::offset_of!(Framebuffer, edid_size) == 48);
+const _: () = assert!(core::mem::offset_of!(Framebuffer, edid) == 56);
+const _: () = assert!(core::mem::offset_of!(Framebuffer, mode_count) == 64);
+const _: () = assert!(core::mem::offset_of!(Framebuffer, modes) == 72);
 const _: () = assert!(core::mem::offset_of!(Framebuffer, upright_rotation) == 80);
 
+/// Bytes of `Framebuffer` defined at response revisions 0, 1, and 2.
+const FB_REV0_LEN: usize = 64;
+const FB_REV1_LEN: usize = 80;
+const FB_REV2_LEN: usize = 88;
+
 /// The bootloader's framebuffer, if it supplied one.
-pub fn framebuffer() -> Option<Framebuffer> {
+///
+/// The copy stops at the last field the response revision defines. Revision
+/// 0 ends at the EDID pointer, revision 1 adds the mode list, and revision 2
+/// adds `upright_rotation`. A later revision still begins with that prefix,
+/// so bytes past revision 2 are left unread.
+pub fn framebuffer() -> Result<Framebuffer, &'static str> {
     // SAFETY: Limine writes `response` before entry. The response, the
     // pointer list, and the descriptor live in the higher-half direct map
-    // for the rest of this boot.
+    // for the rest of this boot. The request static is a BootCell, so this
+    // volatile read is not a read of an immutable static.
     unsafe {
-        let response_addr = core::ptr::read_volatile(&raw const FRAMEBUFFER_REQUEST.response);
-        if response_addr == 0 {
-            return None;
-        }
-        let response = core::ptr::read_volatile(response_addr as *const FramebufferResponse);
+        let response = read_fb_response()?;
         if response.count == 0 || response.framebuffers == 0 {
-            return None;
+            return Err("no framebuffer");
         }
         let fb_addr = core::ptr::read_volatile(response.framebuffers as *const u64);
         if fb_addr == 0 {
-            return None;
+            return Err("no framebuffer");
         }
-        Some(core::ptr::read_volatile(fb_addr as *const Framebuffer))
+        let nbytes = match response.revision {
+            0 => FB_REV0_LEN,
+            1 => FB_REV1_LEN,
+            _ => FB_REV2_LEN,
+        };
+        let mut fb = core::mem::zeroed::<Framebuffer>();
+        core::ptr::copy_nonoverlapping(fb_addr as *const u8, (&raw mut fb).cast::<u8>(), nbytes);
+        Ok(fb)
+    }
+}
+
+/// Log the framebuffer, HHDM, and memory-map response revisions.
+pub fn log_response_revisions() -> Result<(), &'static str> {
+    let fb = unsafe { read_fb_response()?.revision };
+    let hhdm = unsafe { read_hhdm_response()?.revision };
+    let memmap = unsafe { read_memmap_response()?.revision };
+    crate::uart::com1_log("perelandra: limine framebuffer revision ");
+    crate::uart::com1_dec(fb);
+    crate::uart::com1_log(" hhdm ");
+    crate::uart::com1_dec(hhdm);
+    crate::uart::com1_log(" memmap ");
+    crate::uart::com1_dec(memmap);
+    crate::uart::com1_log("\n");
+    Ok(())
+}
+
+unsafe fn read_fb_response() -> Result<FramebufferResponse, &'static str> {
+    unsafe {
+        let req = FRAMEBUFFER_REQUEST.as_ptr();
+        let response_addr = core::ptr::read_volatile(&raw const (*req).response);
+        if response_addr == 0 {
+            return Err("no framebuffer");
+        }
+        Ok(core::ptr::read_volatile(
+            response_addr as *const FramebufferResponse,
+        ))
     }
 }
 
 #[repr(C)]
 struct HhdmResponse {
-    _revision: u64,
+    revision: u64,
     offset: u64,
 }
 
 #[repr(C)]
 struct MemmapResponse {
-    _revision: u64,
+    revision: u64,
     count: u64,
     entries: u64,
 }
@@ -160,12 +236,17 @@ struct MemmapEntry {
 /// Higher-half direct-map offset, if Limine supplied one.
 pub fn hhdm_offset() -> Option<u64> {
     // SAFETY: Limine writes the response before entry and maps it for this boot.
+    unsafe { read_hhdm_response().ok().map(|response| response.offset) }
+}
+
+unsafe fn read_hhdm_response() -> Result<HhdmResponse, &'static str> {
     unsafe {
-        let response = core::ptr::read_volatile(&raw const HHDM_REQUEST.response);
+        let req = HHDM_REQUEST.as_ptr();
+        let response = core::ptr::read_volatile(&raw const (*req).response);
         if response == 0 {
-            return None;
+            return Err("no higher-half map");
         }
-        Some(core::ptr::read_volatile(response as *const HhdmResponse).offset)
+        Ok(core::ptr::read_volatile(response as *const HhdmResponse))
     }
 }
 
@@ -173,11 +254,7 @@ pub fn hhdm_offset() -> Option<u64> {
 pub fn copy_memmap(out: &mut [MemRegion]) -> Result<usize, &'static str> {
     // SAFETY: the entry array is in bootloader memory, read before we replace CR3.
     unsafe {
-        let response = core::ptr::read_volatile(&raw const MEMMAP_REQUEST.response);
-        if response == 0 {
-            return Err("no memory map");
-        }
-        let map = core::ptr::read_volatile(response as *const MemmapResponse);
+        let map = read_memmap_response()?;
         if map.count == 0 || map.entries == 0 {
             return Err("empty memory map");
         }
@@ -212,7 +289,7 @@ pub fn base_revision_supported() -> bool {
     // Volatile: the bootloader writes this word before entry, and LLVM must
     // not fold it back to the link-time value.
     let word = unsafe {
-        let base = &raw const BASE_REVISION_TAG as *const u64;
+        let base = BASE_REVISION_TAG.as_ptr() as *const u64;
         core::ptr::read_volatile(base.add(2))
     };
     // Keep the markers in the object file. The linker script KEEP()s them.
@@ -224,4 +301,24 @@ pub fn base_revision_supported() -> bool {
         &raw const MEMMAP_REQUEST,
     ));
     word == 0
+}
+
+unsafe fn read_memmap_response() -> Result<MemmapResponse, &'static str> {
+    unsafe {
+        let req = MEMMAP_REQUEST.as_ptr();
+        let response = core::ptr::read_volatile(&raw const (*req).response);
+        if response == 0 {
+            return Err("no memory map");
+        }
+        Ok(core::ptr::read_volatile(response as *const MemmapResponse))
+    }
+}
+
+/// First address of a frame that is fully inside a region that starts at `base`.
+///
+/// A start that is not page aligned rounds up. Rounding down would claim
+/// bytes that belong to the previous region.
+pub fn page_round_up(base: u64) -> Option<u64> {
+    const PAGE: u64 = 4096;
+    base.checked_add(PAGE - 1).map(|sum| sum & !(PAGE - 1))
 }

@@ -116,6 +116,13 @@ fi
 umask 077
 rundir=$(mktemp -d "${XDG_RUNTIME_DIR:-$HOME}/perelandra.XXXXXX")
 chmod 0700 "$rundir"
+# Boot the copy in this directory, not the system path. The hash is of the
+# copy. The pin is the Ubuntu OVMF image named in README.md.
+ovmf_copy="$rundir/OVMF.fd"
+ovmf_pin=7104ea759145e347d036a48045c38a7c24fb8885b314a9366f61e5b682429186
+cp -- "$ovmf" "$ovmf_copy"
+echo "${ovmf_pin}  ${ovmf_copy}" | sha256sum -c -
+echo "ovmf copy: ${ovmf_copy}"
 com2_log="$build/com2.log"
 : >"$com2_log"
 python3 - "$rundir/com2.sock" "$com2_log" <<'PY' &
@@ -149,7 +156,7 @@ qemu=(
     qemu-system-x86_64
     -machine q35
     -smp 2
-    -bios "$ovmf"
+    -bios "$ovmf_copy"
     -drive if=none,id=boot,format=raw,file="$img"
     -device qemu-xhci,id=xhci
     -device usb-storage,bus=xhci.0,drive=boot,bootindex=0
@@ -194,12 +201,32 @@ if ! grep -F "perelandra: idt breakpoint handled 2" "$log" >/dev/null; then
     echo "COM1 log has no two-breakpoint line" >&2
     exit 1
 fi
-if ! grep -F "perelandra: paging pg 1 pae 1 nx 1" "$log" | grep -F "wx ok" >/dev/null; then
+if ! grep -F "perelandra: paging pg 1 pae 1 nx 1" "$log" | grep -F "wp 1" | grep -F "pge 1" | grep -F "wx ok" >/dev/null; then
     echo "COM1 log has no paging line" >&2
+    exit 1
+fi
+if ! grep -F "perelandra: w+x rejected" "$log" >/dev/null; then
+    echo "COM1 log has no W+X rejection" >&2
+    exit 1
+fi
+if ! grep -F "perelandra: stack guards kernel " "$log" >/dev/null; then
+    echo "COM1 log has no stack guard line" >&2
     exit 1
 fi
 if ! grep -F "read 0xc0ffee11" "$log" | grep -F "read 0x11eef00c ok" >/dev/null; then
     echo "COM1 log has no heap round trip" >&2
+    exit 1
+fi
+if ! grep -F "zero 0x00000000" "$log" >/dev/null; then
+    echo "COM1 log has no zeroed alloc" >&2
+    exit 1
+fi
+if ! grep -F "perelandra: stack overflow df 1" "$log" >/dev/null; then
+    echo "COM1 log has no stack overflow double fault" >&2
+    exit 1
+fi
+if ! grep -F "perelandra: limine framebuffer revision " "$log" >/dev/null; then
+    echo "COM1 log has no framebuffer revision" >&2
     exit 1
 fi
 if ! grep -F "perelandra: kernel band" "$log" >/dev/null; then
@@ -218,4 +245,4 @@ if [[ "$qemu_status" -ne 33 ]]; then
     echo "expected QEMU exit 33 (guest wrote 0x10), got ${qemu_status}" >&2
     exit 1
 fi
-echo "ok: COM1 hello, two breakpoints, kernel band, COM2 ready, QEMU exit 33"
+echo "ok: COM1 hello, two breakpoints, paging, stack guard, kernel band, COM2 ready, QEMU exit 33"
