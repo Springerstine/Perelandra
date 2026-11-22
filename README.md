@@ -1,6 +1,6 @@
 # Perelandra
 
-Perelandra is an AI-native x86-64 operating system written in Rust. This tree is the day-1 skeleton: a `no_std` kernel, the Limine boot protocol, and a QEMU q35 + OVMF run that prints one line on COM1.
+Perelandra is an AI-native x86-64 operating system written in Rust. This tree boots a `no_std` kernel with Limine on QEMU q35 + OVMF. COM1 (`0x3F8`) is the log, COM2 (`0x2F8`) is the QEMU-only 16550 a host bridge may use later, and the kernel draws one status line on the Limine framebuffer.
 
 The code is dual-licensed under MIT OR Apache-2.0. See [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE).
 
@@ -37,20 +37,27 @@ qemu-system-x86_64 -machine q35 -smp 2 -bios /usr/share/ovmf/OVMF.fd \
   -device qemu-xhci,id=xhci \
   -device usb-storage,bus=xhci.0,drive=boot,bootindex=0 \
   -nic none -display none -no-reboot -no-shutdown \
-  -device isa-debug-exit,iobase=0xf4,iosize=0x04 -serial stdio \
+  -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+  -chardev socket,id=com2,path="$RUNDIR/com2.sock",server=on,wait=off \
+  -serial stdio -serial chardev:com2 \
   -m 4G -cpu host -enable-kvm
 ```
 
+`$RUNDIR` is a fresh directory, mode 0700, created with `umask 077` under `$XDG_RUNTIME_DIR` or `$HOME`. COM2 is that socket. No process speaks a host-bridge protocol on it.
+
 Firmware boot uses a USB disk (`qemu-xhci` and `usb-storage`) so this OVMF build, which has no virtio-blk driver, can read the ESP. The guest has no NIC.
 
-COM1 (ISA 0x3F8, 115200 8N1) is stdout. A passing run prints:
+COM1 (ISA 0x3F8, 115200 8N1) is stdout. Log text is escaped: printable ASCII passes through, `\` becomes `\\`, and any other byte becomes `\xHH`. A newline is still CR LF. A passing run prints:
 
 ```text
 perelandra: hello from COM1
+perelandra: COM1 0x3F8 COM2 0x2F8
+perelandra: kernel band "perelandra kernel band" <width>x<height>
+perelandra: band pixel 0x........ glyph 0x........ ok
 perelandra: limine base revision 6
 ```
 
-and QEMU exits 33, because the kernel writes `0x10` to port `0xF4` (`(0x10 << 1) | 1 = 33`). A panic writes `0x11` and QEMU exits 35. The script's wall clock is 90 seconds (`PERELANDRA_TIMEOUT`). The log is `build/com1.log`.
+COM2 receives only `perelandra: COM2 ready`. The kernel paints that same band text on the framebuffer. QEMU exits 33, because the kernel writes `0x10` to port `0xF4` (`(0x10 << 1) | 1 = 33`). A panic writes `0x11` and QEMU exits 35. The script's wall clock is 90 seconds (`PERELANDRA_TIMEOUT`). Logs are `build/com1.log` and `build/com2.log`.
 
 Without KVM the script uses `-accel tcg -cpu qemu64 -m 512M` so firmware memory init still finishes.
 
@@ -63,4 +70,4 @@ boot/limine.lock pinned bootloader URL and hashes
 scripts/run.sh   fetch, build, image, QEMU
 ```
 
-Day 1 stops at the hello line. There is no disk driver, network stack, or model file in this tree.
+There is no host bridge, disk driver, network stack, or model file in this tree.
