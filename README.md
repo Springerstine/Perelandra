@@ -27,13 +27,13 @@ Host tools: `rustup`, `qemu-system-x86_64`, OVMF, `sfdisk`, `mkfs.fat`, `mtools`
 That command:
 
 1. Checks the Limine 12.11.1 tarball and `BOOTX64.EFI` against `boot/limine.lock`.
-2. Checks `/usr/share/ovmf/OVMF.fd` (or `OVMF=`) against `boot/ovmf.lock`.
-3. Builds the QEMU kernel: `cargo build --release --locked --target x86_64-unknown-none -p kernel --features qemu`.
-4. Writes a 64 MiB GPT disk with one EFI System Partition and the kernel on it.
+2. Builds the QEMU kernel: `cargo build --release --locked --target x86_64-unknown-none -p kernel --features qemu`.
+3. Writes a 64 MiB GPT disk with one EFI System Partition and the kernel on it.
+4. Copies `/usr/share/ovmf/OVMF.fd` (or `OVMF=`) into the 0700 run directory, checks that copy against `boot/ovmf.lock`, and boots the copy.
 5. Boots QEMU. With `/dev/kvm` openable, the script's argv is:
 
 ```text
-qemu-system-x86_64 -machine q35 -smp 2 -bios /usr/share/ovmf/OVMF.fd \
+qemu-system-x86_64 -machine q35 -smp 2 -bios "$RUNDIR/OVMF.fd" \
   -drive if=none,id=boot,format=raw,file=build/perelandra.img \
   -device qemu-xhci,id=xhci \
   -device usb-storage,bus=xhci.0,drive=boot,bootindex=0 \
@@ -44,7 +44,7 @@ qemu-system-x86_64 -machine q35 -smp 2 -bios /usr/share/ovmf/OVMF.fd \
   -m 4G -cpu host -enable-kvm
 ```
 
-`$RUNDIR` is a fresh directory, mode 0700, created with `umask 077` under `$XDG_RUNTIME_DIR` or `$HOME`. COM2 is that socket. No process speaks a host-bridge protocol on it.
+`$RUNDIR` is a fresh directory, mode 0700, created with `umask 077` under `$XDG_RUNTIME_DIR` or `$HOME`. The OVMF image QEMU boots is `$RUNDIR/OVMF.fd`, and its sha256 is `7104ea759145e347d036a48045c38a7c24fb8885b314a9366f61e5b682429186`. COM2 is the socket in that directory. No process speaks a host-bridge protocol on it.
 
 Firmware boot uses a USB disk (`qemu-xhci` and `usb-storage`) so this OVMF build, which has no virtio-blk driver, can read the ESP. The guest has no NIC.
 
@@ -55,11 +55,17 @@ The guest escapes COM1. The runner escapes both COM1 and COM2 again before the h
 ```text
 perelandra: hello from COM1
 perelandra: COM1 0x3F8 COM2 0x2F8
+perelandra: if clear pic masked
+perelandra: stack switch rsp <rsp> guard <guard> top <top>
 perelandra: gdt limit 39 cs 0x00000008 tr 0x00000018 tss limit 103 iopb 104 iopl 0
 perelandra: idt limit 4095
 perelandra: idt breakpoint handled 2
-perelandra: paging pg 1 pae 1 nx 1 wx ok cr3 <phys> guard <virt>
-perelandra: heap <virt> write 0xc0ffee11 read 0xc0ffee11 free <virt> write 0x11eef00c read 0x11eef00c ok
+perelandra: paging pg 1 pae 1 nx 1 wp 1 pge 1 wx ok cr3 <phys> guard <virt>
+perelandra: w+x rejected
+perelandra: stack guards kernel <virt> df <virt> nmi <virt> mc <virt>
+perelandra: heap <virt> zero 0x00000000 write 0xc0ffee11 read 0xc0ffee11 free <virt> write 0x11eef00c read 0x11eef00c ok
+perelandra: stack overflow df 1
+perelandra: limine framebuffer revision <n> hhdm <n> memmap <n>
 perelandra: kernel band "perelandra kernel band" <width>x<height>
 perelandra: band pixel 0x........ glyph 0x........ ok
 perelandra: limine base revision 6

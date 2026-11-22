@@ -21,7 +21,7 @@ const FG_G: u8 = 0xf7;
 const FG_B: u8 = 0xfb;
 
 pub fn draw() -> Result<(), &'static str> {
-    let fb = crate::limine_req::framebuffer().ok_or("no framebuffer")?;
+    let fb = crate::limine_req::framebuffer()?;
     if fb.bpp != 32 {
         return Err("framebuffer bpp is not 32");
     }

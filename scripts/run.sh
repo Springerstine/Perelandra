@@ -125,13 +125,24 @@ if [[ -z "$ovmf_sum" ]]; then
     echo "boot/ovmf.lock has no sha256" >&2
     exit 1
 fi
-echo "${ovmf_sum}  ${ovmf}" | sha256sum -c -
 
 # COM2 socket for the later QEMU-only host bridge. Nothing speaks the
 # bridge protocol. The directory is per-run, mode 0700, and not under /tmp.
 umask 077
 rundir=$(mktemp -d "${XDG_RUNTIME_DIR:-$HOME}/perelandra.XXXXXX")
 chmod 0700 "$rundir"
+cleanup() {
+    if [[ -n "${reader:-}" ]]; then
+        kill "$reader" 2>/dev/null || true
+    fi
+    rm -rf "$rundir"
+}
+# The trap is armed before the copy is hashed, so a bad hash still deletes it.
+trap cleanup EXIT
+ovmf_copy="$rundir/OVMF.fd"
+cp -- "$ovmf" "$ovmf_copy"
+echo "${ovmf_sum}  ${ovmf_copy}" | sha256sum -c -
+echo "ovmf copy: ${ovmf_copy}"
 com2_log="$build/com2.log"
 : >"$com2_log"
 python3 - "$rundir/com2.sock" "$com2_log" "$log_cap" <<'PY' &
@@ -162,17 +173,12 @@ with open(out, "wb") as fh:
         written += len(chunk)
 PY
 reader=$!
-cleanup() {
-    kill "$reader" 2>/dev/null || true
-    rm -rf "$rundir"
-}
-trap cleanup EXIT
 
 qemu=(
     qemu-system-x86_64
     -machine q35
     -smp 2
-    -bios "$ovmf"
+    -bios "$ovmf_copy"
     -drive if=none,id=boot,format=raw,file="$img"
     -device qemu-xhci,id=xhci
     -device usb-storage,bus=xhci.0,drive=boot,bootindex=0
@@ -227,12 +233,36 @@ if ! grep -E '^perelandra: idt breakpoint handled 2(\\x0d)?$' "$log" >/dev/null;
     echo "COM1 log has no two-breakpoint line" >&2
     exit 1
 fi
-if ! grep -F "perelandra: paging pg 1 pae 1 nx 1" "$log" | grep -F "wx ok" >/dev/null; then
+if ! grep -F "perelandra: paging pg 1 pae 1 nx 1" "$log" | grep -F "wp 1" | grep -F "pge 1" | grep -F "wx ok" >/dev/null; then
     echo "COM1 log has no paging line" >&2
+    exit 1
+fi
+if ! grep -F "perelandra: w+x rejected" "$log" >/dev/null; then
+    echo "COM1 log has no W+X rejection" >&2
+    exit 1
+fi
+if ! grep -F "perelandra: stack switch rsp " "$log" >/dev/null; then
+    echo "COM1 log has no kernel stack switch" >&2
+    exit 1
+fi
+if ! grep -F "perelandra: stack guards kernel " "$log" >/dev/null; then
+    echo "COM1 log has no stack guard line" >&2
     exit 1
 fi
 if ! grep -F "read 0xc0ffee11" "$log" | grep -F "read 0x11eef00c ok" >/dev/null; then
     echo "COM1 log has no heap round trip" >&2
+    exit 1
+fi
+if ! grep -F "zero 0x00000000" "$log" >/dev/null; then
+    echo "COM1 log has no zeroed alloc" >&2
+    exit 1
+fi
+if ! grep -F "perelandra: stack overflow df 1" "$log" >/dev/null; then
+    echo "COM1 log has no stack overflow double fault" >&2
+    exit 1
+fi
+if ! grep -F "perelandra: limine framebuffer revision " "$log" >/dev/null; then
+    echo "COM1 log has no framebuffer revision" >&2
     exit 1
 fi
 if ! grep -F "perelandra: kernel band" "$log" >/dev/null; then
@@ -251,4 +281,4 @@ if [[ "$qemu_status" -ne 33 ]]; then
     echo "expected QEMU exit 33 (guest wrote 0x10), got ${qemu_status}" >&2
     exit 1
 fi
-echo "ok: COM1 hello, two breakpoints, kernel band, COM2 ready, QEMU exit 33"
+echo "ok: COM1 hello, two breakpoints, paging, stack guard, kernel band, COM2 ready, QEMU exit 33"

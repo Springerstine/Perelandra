@@ -16,13 +16,14 @@ const TSS_SELECTOR: u16 = 0x18;
 static mut GDT: [u64; GDT_ENTRIES] = [0; GDT_ENTRIES];
 static mut TSS: [u8; TSS_BYTES] = [0; TSS_BYTES];
 
-#[repr(C, align(16))]
-struct Stack([u8; 4096]);
+const IST_STACK_BYTES: u64 = 4096;
 
-static mut KERNEL_STACK: Stack = Stack([0; 4096]);
-static mut DF_STACK: Stack = Stack([0; 4096]);
-static mut NMI_STACK: Stack = Stack([0; 4096]);
-static mut MC_STACK: Stack = Stack([0; 4096]);
+unsafe extern "C" {
+    static kernel_stack_top: [u8; 0];
+    static kernel_stack_df: [u8; 0];
+    static kernel_stack_nmi: [u8; 0];
+    static kernel_stack_mc: [u8; 0];
+}
 
 pub fn init() -> Result<(), &'static str> {
     // SAFETY: the BSP runs this once, before `lgdt` / `ltr` and before any
@@ -41,11 +42,13 @@ unsafe fn write_tss() {
         let tss = &raw mut TSS;
         core::ptr::write_bytes(tss, 0, 1);
         // Hardware TSS: RSP0 at byte 4, IST1 at byte 36, I/O map base at byte 102.
-        write_u64(tss.cast::<u8>(), 4, stack_top(&raw mut KERNEL_STACK));
+        // RSP0 is the top of the 16 KiB kernel stack. Each IST top is one
+        // frame above an unmapped guard.
+        write_u64(tss.cast::<u8>(), 4, &raw const kernel_stack_top as u64);
         let (df, nmi, mc) = (
-            stack_top(&raw mut DF_STACK),
-            stack_top(&raw mut NMI_STACK),
-            stack_top(&raw mut MC_STACK),
+            stack_top(&raw const kernel_stack_df),
+            stack_top(&raw const kernel_stack_nmi),
+            stack_top(&raw const kernel_stack_mc),
         );
         write_u64(tss.cast::<u8>(), 36, df);
         write_u64(tss.cast::<u8>(), 44, nmi);
@@ -166,8 +169,8 @@ fn tss_descriptor(base: u64, limit: u32) -> [u64; 2] {
     [low, high]
 }
 
-unsafe fn stack_top(stack: *mut Stack) -> u64 {
-    (stack as u64) + core::mem::size_of::<Stack>() as u64
+fn stack_top(bottom: *const [u8; 0]) -> u64 {
+    (bottom as u64).wrapping_add(IST_STACK_BYTES)
 }
 
 unsafe fn write_u64(base: *mut u8, offset: usize, value: u64) {

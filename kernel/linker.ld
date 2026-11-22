@@ -56,6 +56,29 @@ SECTIONS
         *(COMMON)
         *(.bss .bss.*)
         kernel_bss_end = .;
+        /* The kernel stack is 16 KiB. The page below it is a guard: this
+           image owns the frame, and the kernel page tables leave it
+           unmapped. IST stacks are one frame each, with the same kind of
+           guard. Stacks grow down, so an overflow writes the guard. */
+        . = ALIGN(0x1000);
+        kernel_guard_kernel = .;
+        . += 0x1000;
+        kernel_stack_kernel = .;
+        . += 0x4000;
+        kernel_stack_top = .;
+        kernel_guard_df = .;
+        . += 0x1000;
+        kernel_stack_df = .;
+        . += 0x1000;
+        kernel_guard_nmi = .;
+        . += 0x1000;
+        kernel_stack_nmi = .;
+        . += 0x1000;
+        kernel_guard_mc = .;
+        . += 0x1000;
+        kernel_stack_mc = .;
+        . += 0x1000;
+        kernel_stacks_end = .;
     } :data
 
     /DISCARD/ : {
