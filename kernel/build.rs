@@ -21,6 +21,7 @@ fn isr_stubs() -> String {
 .section .text
 .global isr_common
 isr_common:
+    cli
     push rax
     push rcx
     push rdx
@@ -37,11 +38,13 @@ isr_common:
     push r14
     push r15
     mov rdi, rsp
-    mov rax, rsp
+    # rbx is callee-saved, so the frame survives exception_entry. rax does not.
+    mov rbx, rsp
+    # Call with rsp 16-byte aligned. An extra sub 8 would misalign the callee.
     and rsp, -16
-    sub rsp, 8
+    cld
     call exception_entry
-    mov rsp, rax
+    mov rsp, rbx
     pop r15
     pop r14
     pop r13

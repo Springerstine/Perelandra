@@ -29,6 +29,10 @@ SECTIONS
 
     .data : {
         *(.data .data.*)
+        /* Keep .got here. An orphan .got shares .rodata's page, and Limine
+           rejects LOAD segments with different permissions on one page. */
+        *(.got .got.*)
+        *(.got.plt)
     }
 
     .bss : {
