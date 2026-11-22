@@ -69,6 +69,8 @@ perelandra: avx2 xsave 1 avx 1 avx2 1 osxsave 1 xcr0 0x00000007
 perelandra: mp cpus 2
 perelandra: cpu 0 lapic 0x........ bsp
 perelandra: cpu 1 lapic 0x........
+perelandra: pci dev <n> func <n> id 0x........:0x........ cmd 0x........ io 0 mem 0 bm 0 cleared
+perelandra: pci readback ok cleared <n>
 perelandra: limine framebuffer revision <n> hhdm <n> memmap <n>
 perelandra: kernel band "perelandra kernel band" <width>x<height>
 perelandra: band pixel 0x........ glyph 0x........ ok
