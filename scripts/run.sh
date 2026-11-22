@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT OR Apache-2.0
-# Build the day-1 kernel, pack a USB disk image, and boot it on QEMU q35 + OVMF.
-# COM1 is the only serial port and is the process's stdout.
+# Build the kernel, pack a USB disk image, and boot it on QEMU q35 + OVMF.
+# COM1 is stdout. COM2 is a UNIX-socket 16550 with no host bridge on the other end.
 
 set -euo pipefail
 
@@ -97,6 +97,40 @@ if [[ -z "$ovmf" || ! -f "$ovmf" ]]; then
     exit 1
 fi
 
+# COM2 socket for the later QEMU-only host bridge. Nothing speaks the
+# bridge protocol. The directory is per-run, mode 0700, and not under /tmp.
+umask 077
+rundir=$(mktemp -d "${XDG_RUNTIME_DIR:-$HOME}/perelandra.XXXXXX")
+chmod 0700 "$rundir"
+com2_log="$build/com2.log"
+: >"$com2_log"
+python3 - "$rundir/com2.sock" "$com2_log" <<'PY' &
+import socket, sys, time
+path, out = sys.argv[1], sys.argv[2]
+deadline = time.time() + 30
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+while True:
+    try:
+        sock.connect(path)
+        break
+    except OSError:
+        if time.time() > deadline:
+            sys.exit(1)
+        time.sleep(0.02)
+with open(out, "wb") as fh:
+    while True:
+        data = sock.recv(4096)
+        if not data:
+            break
+        fh.write(data)
+PY
+reader=$!
+cleanup() {
+    kill "$reader" 2>/dev/null || true
+    rm -rf "$rundir"
+}
+trap cleanup EXIT
+
 qemu=(
     qemu-system-x86_64
     -machine q35
@@ -110,7 +144,9 @@ qemu=(
     -no-reboot
     -no-shutdown
     -device isa-debug-exit,iobase=0xf4,iosize=0x04
+    -chardev socket,id=com2,path="$rundir/com2.sock",server=on,wait=off
     -serial stdio
+    -serial chardev:com2
 )
 if [[ -r /dev/kvm && -w /dev/kvm ]]; then
     qemu+=(-m 4G -cpu host -enable-kvm)
@@ -128,13 +164,28 @@ timeout --foreground "$timeout_s" "${qemu[@]}" 2>&1 | tee "$log"
 qemu_status=${PIPESTATUS[0]}
 set -e
 
+wait "$reader" || true
 echo "qemu exit: ${qemu_status}"
+echo "---- COM2 ----"
+cat "$com2_log"
 if ! grep -F "perelandra: hello from COM1" "$log" >/dev/null; then
     echo "COM1 log has no hello line" >&2
+    exit 1
+fi
+if ! grep -F "perelandra: kernel band" "$log" >/dev/null; then
+    echo "COM1 log has no kernel band line" >&2
+    exit 1
+fi
+if ! grep -F "band pixel" "$log" | grep -F " glyph " | grep -F " ok" >/dev/null; then
+    echo "COM1 log has no band pixel read-back" >&2
+    exit 1
+fi
+if ! grep -F "perelandra: COM2 ready" "$com2_log" >/dev/null; then
+    echo "COM2 log has no ready line" >&2
     exit 1
 fi
 if [[ "$qemu_status" -ne 33 ]]; then
     echo "expected QEMU exit 33 (guest wrote 0x10), got ${qemu_status}" >&2
     exit 1
 fi
-echo "ok: COM1 hello and QEMU exit 33"
+echo "ok: COM1 hello, kernel band, COM2 ready, QEMU exit 33"
