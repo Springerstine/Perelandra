@@ -195,8 +195,8 @@ if [[ -r /dev/kvm && -w /dev/kvm ]]; then
     qemu+=(-m 4G -cpu host -enable-kvm)
     echo "accel: kvm (-m 4G -cpu host)"
 else
-    qemu+=(-m 512M -cpu qemu64 -accel tcg)
-    echo "accel: tcg (-m 512M -cpu qemu64; /dev/kvm is not usable)"
+    qemu+=(-m 512M -cpu Skylake-Client,pcid=off,x2apic=off,tsc-deadline=off,hle=off,invpcid=off,rtm=off,xsavec=off -accel tcg)
+    echo "accel: tcg (-m 512M -cpu Skylake-Client with TCG-unsupported bits off; /dev/kvm is not usable)"
 fi
 
 log="$build/com1.log"
@@ -257,8 +257,12 @@ if ! grep -F "zero 0x00000000" "$log" >/dev/null; then
     echo "COM1 log has no zeroed alloc" >&2
     exit 1
 fi
-if ! grep -F "perelandra: stack overflow df 1" "$log" >/dev/null; then
+if ! grep -E '^perelandra: stack overflow df 1(\\x0d)?$' "$log" >/dev/null; then
     echo "COM1 log has no stack overflow double fault" >&2
+    exit 1
+fi
+if ! grep -E '^perelandra: avx2 xsave 1 avx 1 avx2 1 osxsave 1 xcr0 0x00000007(\\x0d)?$' "$log" >/dev/null; then
+    echo "COM1 log has no AVX2 line" >&2
     exit 1
 fi
 if ! grep -F "perelandra: limine framebuffer revision " "$log" >/dev/null; then

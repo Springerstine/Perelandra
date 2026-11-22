@@ -65,6 +65,7 @@ perelandra: w+x rejected
 perelandra: stack guards kernel <virt> df <virt> nmi <virt> mc <virt>
 perelandra: heap <virt> zero 0x00000000 write 0xc0ffee11 read 0xc0ffee11 free <virt> write 0x11eef00c read 0x11eef00c ok
 perelandra: stack overflow df 1
+perelandra: avx2 xsave 1 avx 1 avx2 1 osxsave 1 xcr0 0x00000007
 perelandra: limine framebuffer revision <n> hhdm <n> memmap <n>
 perelandra: kernel band "perelandra kernel band" <width>x<height>
 perelandra: band pixel 0x........ glyph 0x........ ok
@@ -73,7 +74,7 @@ perelandra: limine base revision 6
 
 COM2 receives only `perelandra: COM2 ready`. The kernel paints that same band text on the framebuffer. With `--features qemu`, QEMU exits 33 because the kernel writes `0x10` to port `0xF4` (`(0x10 << 1) | 1 = 33`). A panic writes `0x11` and QEMU exits 35. The script's wall clock is 90 seconds (`PERELANDRA_TIMEOUT`). `boot/limine.conf` sets `serial: yes` and `editor_enabled: no`.
 
-Without KVM the script uses `-accel tcg -cpu qemu64 -m 512M` so firmware memory init still finishes.
+Without KVM the script uses `-accel tcg -cpu Skylake-Client` with the bits this TCG build rejects turned off (`pcid`, `x2apic`, `tsc-deadline`, `hle`, `invpcid`, `rtm`, `xsavec`), and `-m 512M`. `qemu64` plus only `+xsave,+avx,+avx2` stops inside the CR4.OSXSAVE write on this TCG. `-cpu host` already exposes AVX2.
 
 ## Layout
 

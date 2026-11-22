@@ -103,8 +103,9 @@ pub fn init() -> Result<(), &'static str> {
     enable_wp();
 
     // SAFETY: PML4 is the tables just built. Interrupts are still masked.
-    // The kernel stack, GDT, and IDT stay mapped. PGE is set after this
-    // load, so the first fill is not global.
+    // The kernel stack, GDT, and IDT stay mapped. Load CR3 before PGE is
+    // set. Clearing PGE first drops global TLB entries Limine may have
+    // left behind; a CR3 load does not drop those while PGE stays 1.
     unsafe {
         core::arch::asm!(
             "mov cr3, {pml4}",
@@ -112,6 +113,7 @@ pub fn init() -> Result<(), &'static str> {
             options(nostack, preserves_flags),
         );
     }
+    clear_pge();
     enable_pge()?;
 
     report(pml4, hhdm, guard)?;
@@ -557,6 +559,19 @@ fn enable_wp() {
             "or {tmp}, {bit}",
             "mov cr0, {tmp}",
             bit = in(reg) CR0_WP,
+            tmp = out(reg) _,
+            options(nomem, nostack),
+        );
+    }
+}
+
+fn clear_pge() {
+    unsafe {
+        core::arch::asm!(
+            "mov {tmp}, cr4",
+            "and {tmp}, {mask}",
+            "mov cr4, {tmp}",
+            mask = in(reg) !CR4_PGE,
             tmp = out(reg) _,
             options(nomem, nostack),
         );
