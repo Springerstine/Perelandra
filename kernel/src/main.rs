@@ -5,6 +5,7 @@
 #![no_std]
 #![no_main]
 
+mod avx;
 mod band;
 mod gdt;
 mod heap;
@@ -35,6 +36,7 @@ const EXIT_FAIL: u32 = 0x11;
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
     core::arch::naked_asm!(
+        "xor rbp, rbp",
         "lea rsp, [{top}]",
         "call {main}",
         "ud2",
@@ -85,6 +87,13 @@ extern "C" fn kernel_main() -> ! {
     #[cfg(feature = "qemu")]
     if let Err(err) = idt::overflow_df_test() {
         uart::com1_log("perelandra: stack ");
+        uart::com1_log(err);
+        uart::com1_log("\n");
+        x86::debug_exit(EXIT_FAIL);
+    }
+
+    if let Err(err) = avx::init() {
+        uart::com1_log("perelandra: avx2 ");
         uart::com1_log(err);
         uart::com1_log("\n");
         x86::debug_exit(EXIT_FAIL);

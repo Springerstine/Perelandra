@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 # Build the kernel, pack a USB disk image, and boot it on QEMU q35 + OVMF.
 # COM1 is stdout. COM2 is a UNIX-socket 16550 with no host bridge on the other end.
-# Guest bytes are escaped before they reach the terminal. Each log stops at 1 MiB.
+# PERELANDRA_CPU selects the guest CPU. Empty keeps KVM host, or Skylake-Client
+# on TCG. qemu64 and SandyBridge are negative AVX2 boots: the guest must
+# refuse and QEMU must exit 35.
 
 set -euo pipefail
 
@@ -191,13 +193,37 @@ qemu=(
     -serial stdio
     -serial chardev:com2
 )
-if [[ -r /dev/kvm && -w /dev/kvm ]]; then
-    qemu+=(-m 4G -cpu host -enable-kvm)
-    echo "accel: kvm (-m 4G -cpu host)"
-else
-    qemu+=(-m 512M -cpu qemu64 -accel tcg)
-    echo "accel: tcg (-m 512M -cpu qemu64; /dev/kvm is not usable)"
-fi
+cpu_case="${PERELANDRA_CPU:-}"
+avx_refuse=""
+case "$cpu_case" in
+    "")
+        if [[ -r /dev/kvm && -w /dev/kvm ]]; then
+            qemu+=(-m 4G -cpu host -enable-kvm)
+            echo "accel: kvm (-m 4G -cpu host)"
+        else
+            qemu+=(-m 512M -cpu Skylake-Client,pcid=off,x2apic=off,tsc-deadline=off,hle=off,invpcid=off,rtm=off,xsavec=off -accel tcg)
+            echo "accel: tcg (-m 512M -cpu Skylake-Client with TCG-unsupported bits off; /dev/kvm is not usable)"
+        fi
+        ;;
+    Skylake-Client)
+        qemu+=(-m 512M -cpu Skylake-Client,pcid=off,x2apic=off,tsc-deadline=off,hle=off,invpcid=off,rtm=off,xsavec=off -accel tcg)
+        echo "accel: tcg (-m 512M -cpu Skylake-Client with TCG-unsupported bits off)"
+        ;;
+    qemu64)
+        qemu+=(-m 512M -cpu qemu64 -accel tcg)
+        echo "accel: tcg (-m 512M -cpu qemu64; negative AVX2 run)"
+        avx_refuse='^perelandra: avx2 xsave is not available(\\x0d)?$'
+        ;;
+    SandyBridge)
+        qemu+=(-m 512M -cpu SandyBridge -accel tcg)
+        echo "accel: tcg (-m 512M -cpu SandyBridge; negative AVX2 run)"
+        avx_refuse='^perelandra: avx2 avx2 is not available(\\x0d)?$'
+        ;;
+    *)
+        echo "PERELANDRA_CPU must be empty, Skylake-Client, qemu64, or SandyBridge" >&2
+        exit 1
+        ;;
+esac
 
 log="$build/com1.log"
 : >"$log"
@@ -257,8 +283,24 @@ if ! grep -F "zero 0x00000000" "$log" >/dev/null; then
     echo "COM1 log has no zeroed alloc" >&2
     exit 1
 fi
-if ! grep -F "perelandra: stack overflow df 1" "$log" >/dev/null; then
+if ! grep -E '^perelandra: stack overflow df 1(\\x0d)?$' "$log" >/dev/null; then
     echo "COM1 log has no stack overflow double fault" >&2
+    exit 1
+fi
+if [[ -n "$avx_refuse" ]]; then
+    if ! grep -E "$avx_refuse" "$log" >/dev/null; then
+        echo "COM1 log has no expected AVX2 refusal" >&2
+        exit 1
+    fi
+    if [[ "$qemu_status" -ne 35 ]]; then
+        echo "expected QEMU exit 35 (guest wrote 0x11), got ${qemu_status}" >&2
+        exit 1
+    fi
+    echo "ok: AVX2 refused (${cpu_case}), QEMU exit 35"
+    exit 0
+fi
+if ! grep -E '^perelandra: avx2 xsave 1 avx 1 avx2 1 osxsave 1 xcr0 0x00000007(\\x0d)?$' "$log" >/dev/null; then
+    echo "COM1 log has no AVX2 line" >&2
     exit 1
 fi
 if ! grep -F "perelandra: limine framebuffer revision " "$log" >/dev/null; then
