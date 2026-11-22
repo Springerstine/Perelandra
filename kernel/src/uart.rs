@@ -79,6 +79,14 @@ pub fn com1_hex_u32(value: u32) {
     }
 }
 
+pub fn com1_hex_u64(value: u64) {
+    put(COM1_BASE, b'0');
+    put(COM1_BASE, b'x');
+    for shift in (0..16).rev() {
+        put(COM1_BASE, hex(((value >> (shift * 4)) & 0x0f) as u8));
+    }
+}
+
 /// Raw COM2 bytes. No escape layer: the bridge will frame this port itself.
 pub fn com2_raw(bytes: &[u8]) {
     for byte in bytes {

@@ -7,6 +7,7 @@ fn main() {
     println!("cargo:rustc-link-arg=-T{dir}/linker.ld");
     println!("cargo:rustc-link-arg=-zmax-page-size=0x1000");
     println!("cargo:rustc-link-arg=-static");
+    println!("cargo:rustc-link-arg=-znorelro");
 
     let out = std::env::var("OUT_DIR").expect("OUT_DIR");
     let path = std::path::Path::new(&out).join("isr_stubs.s");

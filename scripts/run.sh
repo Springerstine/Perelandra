@@ -180,6 +180,14 @@ if ! grep -F "perelandra: idt breakpoint handled" "$log" >/dev/null; then
     echo "COM1 log has no IDT breakpoint line" >&2
     exit 1
 fi
+if ! grep -F "perelandra: paging pg 1 pae 1 nx 1" "$log" | grep -F "wx ok" >/dev/null; then
+    echo "COM1 log has no paging line" >&2
+    exit 1
+fi
+if ! grep -F "read 0xc0ffee11" "$log" | grep -F "read 0x11eef00c ok" >/dev/null; then
+    echo "COM1 log has no heap round trip" >&2
+    exit 1
+fi
 if ! grep -F "perelandra: kernel band" "$log" >/dev/null; then
     echo "COM1 log has no kernel band line" >&2
     exit 1

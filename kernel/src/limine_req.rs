@@ -36,8 +36,41 @@ static FRAMEBUFFER_REQUEST: FramebufferRequest = FramebufferRequest {
 };
 
 #[used]
+#[unsafe(link_section = ".limine_requests")]
+static HHDM_REQUEST: Request = Request {
+    id: [
+        0xc7b1dd30df4c8b88,
+        0x0a82e883a194f07b,
+        0x48dcf1cb8ad2b852,
+        0x63984e959a98244b,
+    ],
+    revision: 0,
+    response: 0,
+};
+
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static MEMMAP_REQUEST: Request = Request {
+    id: [
+        0xc7b1dd30df4c8b88,
+        0x0a82e883a194f07b,
+        0x67cf3d9d378a806f,
+        0xe304acdfc50c3c62,
+    ],
+    revision: 0,
+    response: 0,
+};
+
+#[used]
 #[unsafe(link_section = ".limine_requests_end_marker")]
 static END_MARKER: [u64; 2] = [0xadc0e0531bb10d03, 0x9572709f31764c62];
+
+#[repr(C, align(8))]
+struct Request {
+    id: [u64; 4],
+    revision: u64,
+    response: u64,
+}
 
 #[repr(C, align(8))]
 struct FramebufferRequest {
@@ -104,6 +137,76 @@ pub fn framebuffer() -> Option<Framebuffer> {
     }
 }
 
+#[repr(C)]
+struct HhdmResponse {
+    _revision: u64,
+    offset: u64,
+}
+
+#[repr(C)]
+struct MemmapResponse {
+    _revision: u64,
+    count: u64,
+    entries: u64,
+}
+
+#[repr(C)]
+struct MemmapEntry {
+    base: u64,
+    length: u64,
+    kind: u64,
+}
+
+/// Higher-half direct-map offset, if Limine supplied one.
+pub fn hhdm_offset() -> Option<u64> {
+    // SAFETY: Limine writes the response before entry and maps it for this boot.
+    unsafe {
+        let response = core::ptr::read_volatile(&raw const HHDM_REQUEST.response);
+        if response == 0 {
+            return None;
+        }
+        Some(core::ptr::read_volatile(response as *const HhdmResponse).offset)
+    }
+}
+
+/// Copy the firmware memory map. `kind` is the Limine entry type.
+pub fn copy_memmap(out: &mut [MemRegion]) -> Result<usize, &'static str> {
+    // SAFETY: the entry array is in bootloader memory, read before we replace CR3.
+    unsafe {
+        let response = core::ptr::read_volatile(&raw const MEMMAP_REQUEST.response);
+        if response == 0 {
+            return Err("no memory map");
+        }
+        let map = core::ptr::read_volatile(response as *const MemmapResponse);
+        if map.count == 0 || map.entries == 0 {
+            return Err("empty memory map");
+        }
+        if map.count as usize > out.len() {
+            return Err("memory map is too long");
+        }
+        for i in 0..map.count as usize {
+            let ptr = core::ptr::read_volatile((map.entries as *const u64).add(i));
+            if ptr == 0 {
+                return Err("memory map hole");
+            }
+            let entry = core::ptr::read_volatile(ptr as *const MemmapEntry);
+            out[i] = MemRegion {
+                base: entry.base,
+                length: entry.length,
+                kind: entry.kind,
+            };
+        }
+        Ok(map.count as usize)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct MemRegion {
+    pub base: u64,
+    pub length: u64,
+    pub kind: u64,
+}
+
 /// True when the bootloader accepted [`BASE_REVISION`].
 pub fn base_revision_supported() -> bool {
     // Volatile: the bootloader writes this word before entry, and LLVM must
@@ -117,6 +220,8 @@ pub fn base_revision_supported() -> bool {
         &raw const START_MARKER,
         &raw const END_MARKER,
         &raw const FRAMEBUFFER_REQUEST,
+        &raw const HHDM_REQUEST,
+        &raw const MEMMAP_REQUEST,
     ));
     word == 0
 }
