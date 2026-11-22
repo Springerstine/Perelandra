@@ -303,6 +303,22 @@ if ! grep -E '^perelandra: avx2 xsave 1 avx 1 avx2 1 osxsave 1 xcr0 0x00000007(\
     echo "COM1 log has no AVX2 line" >&2
     exit 1
 fi
+if ! grep -E '^perelandra: mp cpus 2(\\x0d)?$' "$log" >/dev/null; then
+    echo "COM1 log has no two-CPU count" >&2
+    exit 1
+fi
+if ! grep -E '^perelandra: cpu 0 lapic 0x[0-9a-f]{8}( bsp)?(\\x0d)?$' "$log" >/dev/null; then
+    echo "COM1 log has no cpu 0 line" >&2
+    exit 1
+fi
+if ! grep -E '^perelandra: cpu 1 lapic 0x[0-9a-f]{8}( bsp)?(\\x0d)?$' "$log" >/dev/null; then
+    echo "COM1 log has no cpu 1 line" >&2
+    exit 1
+fi
+if ! grep -E '^perelandra: cpu [01] lapic 0x[0-9a-f]{8} bsp(\\x0d)?$' "$log" >/dev/null; then
+    echo "COM1 log has no bootstrap CPU line" >&2
+    exit 1
+fi
 if ! grep -F "perelandra: limine framebuffer revision " "$log" >/dev/null; then
     echo "COM1 log has no framebuffer revision" >&2
     exit 1
