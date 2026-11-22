@@ -240,6 +240,12 @@ if [[ "$filter_status" -ne 0 ]]; then
     echo "COM1 escape filter failed: ${filter_status}" >&2
     exit 1
 fi
+runner_class=$(python3 "$root/scripts/runner.py" classify "$qemu_status")
+echo "runner: ${qemu_status} ${runner_class}"
+if [[ "$runner_class" == "error" ]]; then
+    echo "runner error (timeout, crash, or unexpected exit), not a pass" >&2
+    exit 2
+fi
 
 wait "$reader" || true
 echo "qemu exit: ${qemu_status}"
@@ -288,15 +294,15 @@ if ! grep -E '^perelandra: stack overflow df 1(\\x0d)?$' "$log" >/dev/null; then
     exit 1
 fi
 if [[ -n "$avx_refuse" ]]; then
+    if [[ "$runner_class" != "fail" ]]; then
+        echo "expected runner fail (QEMU 35), got ${qemu_status} ${runner_class}" >&2
+        exit 1
+    fi
     if ! grep -E "$avx_refuse" "$log" >/dev/null; then
         echo "COM1 log has no expected AVX2 refusal" >&2
         exit 1
     fi
-    if [[ "$qemu_status" -ne 35 ]]; then
-        echo "expected QEMU exit 35 (guest wrote 0x11), got ${qemu_status}" >&2
-        exit 1
-    fi
-    echo "ok: AVX2 refused (${cpu_case}), QEMU exit 35"
+    echo "ok: AVX2 refused (${cpu_case}), runner fail"
     exit 0
 fi
 if ! grep -E '^perelandra: avx2 xsave 1 avx 1 avx2 1 osxsave 1 xcr0 0x00000007(\\x0d)?$' "$log" >/dev/null; then
@@ -343,8 +349,8 @@ if ! grep -F "perelandra: COM2 ready" "$com2_log" >/dev/null; then
     echo "COM2 log has no ready line" >&2
     exit 1
 fi
-if [[ "$qemu_status" -ne 33 ]]; then
-    echo "expected QEMU exit 33 (guest wrote 0x10), got ${qemu_status}" >&2
+if [[ "$runner_class" != "ended" ]]; then
+    echo "runner: guest failed (${qemu_status} ${runner_class})" >&2
     exit 1
 fi
-echo "ok: COM1 hello, two breakpoints, paging, stack guard, kernel band, COM2 ready, QEMU exit 33"
+echo "ok: COM1 checks passed, runner ended (QEMU 33, grader decided)"

@@ -27,9 +27,11 @@ unsafe extern "C" {
     static kernel_stack_top: [u8; 0];
 }
 
-/// Guest success code for `isa-debug-exit`. QEMU exits with `(0x10 << 1) | 1` = 33.
+/// Guest write for a finished run. QEMU exits with `(0x10 << 1) | 1` = 33.
+/// 33 means the run ended. The host grader decides whether it passed.
 const EXIT_OK: u32 = 0x10;
-/// Guest failure code. QEMU exits with `(0x11 << 1) | 1` = 35.
+/// Guest failure, also written by the panic handler. QEMU exits with
+/// `(0x11 << 1) | 1` = 35.
 const EXIT_FAIL: u32 = 0x11;
 
 /// Limine enters here on its own stack. Leave that stack before any Rust
