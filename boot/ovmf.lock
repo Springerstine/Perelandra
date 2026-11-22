@@ -1,0 +1,3 @@
+# Ubuntu ovmf 2024.02-2ubuntu0.10, file /usr/share/ovmf/OVMF.fd
+# scripts/run.sh checks this sha256 before it passes the file to QEMU -bios.
+sha256=7104ea759145e347d036a48045c38a7c24fb8885b314a9366f61e5b682429186

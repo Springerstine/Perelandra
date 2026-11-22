@@ -31,6 +31,12 @@ pub fn draw() -> Result<(), &'static str> {
     if fb.pitch < fb.width.saturating_mul(4) {
         return Err("framebuffer pitch is too small");
     }
+    if fb.pitch % 4 != 0 {
+        return Err("framebuffer pitch is not a multiple of 4");
+    }
+    if fb.address == 0 || fb.address % 4 != 0 {
+        return Err("framebuffer address is not 4-byte aligned");
+    }
     for (size, shift) in [
         (fb.red_mask_size, fb.red_mask_shift),
         (fb.green_mask_size, fb.green_mask_shift),
@@ -46,9 +52,10 @@ pub fn draw() -> Result<(), &'static str> {
     fill_band(&fb, bg);
     paint_text(&fb, fg);
 
-    let pixel = read_pixel(&fb, 1, 1);
+    let pixel = read_pixel(&fb, 1, 1).ok_or("band pixel read out of range")?;
     // First ink of 'p': glyph row 2, column 1, scaled by 2, plus the margin.
-    let glyph = read_pixel(&fb, MARGIN + SCALE, MARGIN + 2 * SCALE);
+    let glyph = read_pixel(&fb, MARGIN + SCALE, MARGIN + 2 * SCALE)
+        .ok_or("band glyph read out of range")?;
     if pixel != bg || glyph != fg {
         com1_log("perelandra: band pixel ");
         com1_hex_u32(pixel);
@@ -108,27 +115,41 @@ fn paint_text(fb: &Framebuffer, color: u32) {
 }
 
 fn put_pixel(fb: &Framebuffer, x: u64, y: u64, color: u32) {
-    if x >= fb.width || y >= fb.height {
+    let Some(addr) = pixel_addr(fb, x, y) else {
         return;
-    }
-    let offset = y * fb.pitch + x * 4;
-    // SAFETY: `(x, y)` is inside the Limine framebuffer, which is mapped
-    // writable for `height` rows of `pitch` bytes. The store is 32-bit and
-    // 4-byte aligned because `pitch` and `x * 4` are multiples of 4 for a
-    // 32 bpp mode.
+    };
+    // SAFETY: `pixel_addr` returns a 4-byte-aligned address inside the
+    // framebuffer rectangle (`height` rows of `pitch` bytes).
     unsafe {
-        let ptr = (fb.address as *mut u8).add(offset as usize) as *mut u32;
-        core::ptr::write_volatile(ptr, color);
+        core::ptr::write_volatile(addr as *mut u32, color);
     }
 }
 
-fn read_pixel(fb: &Framebuffer, x: u64, y: u64) -> u32 {
-    let offset = y * fb.pitch + x * 4;
-    // SAFETY: same rectangle as `put_pixel`.
-    unsafe {
-        let ptr = (fb.address as *const u8).add(offset as usize) as *const u32;
-        core::ptr::read_volatile(ptr)
+fn read_pixel(fb: &Framebuffer, x: u64, y: u64) -> Option<u32> {
+    let addr = pixel_addr(fb, x, y)?;
+    // SAFETY: same rectangle and alignment as `put_pixel`.
+    unsafe { Some(core::ptr::read_volatile(addr as *const u32)) }
+}
+
+/// 4-byte-aligned address of the pixel at `(x, y)`, inside the framebuffer.
+fn pixel_addr(fb: &Framebuffer, x: u64, y: u64) -> Option<u64> {
+    if fb.pitch % 4 != 0 || fb.address == 0 || fb.address % 4 != 0 {
+        return None;
     }
+    if x >= fb.width || y >= fb.height {
+        return None;
+    }
+    let offset = y.checked_mul(fb.pitch)?.checked_add(x.checked_mul(4)?)?;
+    let end = offset.checked_add(4)?;
+    let span = fb.height.checked_mul(fb.pitch)?;
+    if end > span {
+        return None;
+    }
+    let addr = fb.address.checked_add(offset)?;
+    if addr % 4 != 0 {
+        return None;
+    }
+    Some(addr)
 }
 
 fn pack(fb: &Framebuffer, red: u8, green: u8, blue: u8) -> u32 {
