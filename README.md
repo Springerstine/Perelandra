@@ -1,2 +1,66 @@
-# perelandra
-Perelandra: an AI-native x86 OS from scratch (Rust)
+# Perelandra
+
+Perelandra is an AI-native x86-64 operating system written in Rust. This tree is the day-1 skeleton: a `no_std` kernel, the Limine boot protocol, and a QEMU q35 + OVMF run that prints one line on COM1.
+
+The code is dual-licensed under MIT OR Apache-2.0. See [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE).
+
+The bootloader is [Limine](https://github.com/Limine-Bootloader/Limine) 12.11.1 (BSD-2-Clause). `scripts/run.sh` downloads that binary release and checks its hash. The kernel links no third-party crates.
+
+## Pins
+
+| Piece | Pin |
+|---|---|
+| Rust | `1.100.0` in `rust-toolchain.toml` (stable, 2026-11-12). `rustc 1.100.0 (0ef1bc386 2026-11-09)` |
+| Target | `x86_64-unknown-none` |
+| Limine | 12.11.1, boot-protocol base revision 6. Hashes in `boot/limine.lock` |
+| QEMU | verified with `8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.18)`, sha256 `8a35ccba41582fc6c38b9df85fc9e35fa1d42f414d2d7d8090ee9b2f5e7c0854` |
+| OVMF | verified with Ubuntu `ovmf 2024.02-2ubuntu0.10`, `/usr/share/ovmf/OVMF.fd`, sha256 `7104ea759145e347d036a48045c38a7c24fb8885b314a9366f61e5b682429186` |
+
+## Build and run
+
+Host tools: `rustup`, `qemu-system-x86_64`, OVMF, `sfdisk`, `mkfs.fat`, `mtools` (`mmd`, `mcopy`), `curl`.
+
+```sh
+./scripts/run.sh
+```
+
+That command:
+
+1. Checks the Limine 12.11.1 tarball and `BOOTX64.EFI` against `boot/limine.lock`.
+2. Builds the kernel: `cargo build --release --locked --target x86_64-unknown-none`.
+3. Writes a 64 MiB GPT disk with one EFI System Partition and the kernel on it.
+4. Boots QEMU. With `/dev/kvm` openable, the script's argv is:
+
+```text
+qemu-system-x86_64 -machine q35 -smp 2 -bios /usr/share/ovmf/OVMF.fd \
+  -drive if=none,id=boot,format=raw,file=build/perelandra.img \
+  -device qemu-xhci,id=xhci \
+  -device usb-storage,bus=xhci.0,drive=boot,bootindex=0 \
+  -nic none -display none -no-reboot -no-shutdown \
+  -device isa-debug-exit,iobase=0xf4,iosize=0x04 -serial stdio \
+  -m 4G -cpu host -enable-kvm
+```
+
+Firmware boot uses a USB disk (`qemu-xhci` and `usb-storage`) so this OVMF build, which has no virtio-blk driver, can read the ESP. The guest has no NIC.
+
+COM1 (ISA 0x3F8, 115200 8N1) is stdout. A passing run prints:
+
+```text
+perelandra: hello from COM1
+perelandra: limine base revision 6
+```
+
+and QEMU exits 33, because the kernel writes `0x10` to port `0xF4` (`(0x10 << 1) | 1 = 33`). A panic writes `0x11` and QEMU exits 35. The script's wall clock is 90 seconds (`PERELANDRA_TIMEOUT`). The log is `build/com1.log`.
+
+Without KVM the script uses `-accel tcg -cpu qemu64 -m 512M` so firmware memory init still finishes.
+
+## Layout
+
+```text
+kernel/          no_std kernel crate
+boot/limine.conf Limine menu (protocol: limine)
+boot/limine.lock pinned bootloader URL and hashes
+scripts/run.sh   fetch, build, image, QEMU
+```
+
+Day 1 stops at the hello line. There is no disk driver, network stack, or model file in this tree.

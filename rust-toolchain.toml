@@ -1,0 +1,7 @@
+# Stable 1.100.0, released 2026-11-12 (rustc 0ef1bc386 2026-11-09).
+# A version pin, not the floating "stable" channel.
+[toolchain]
+channel = "1.100.0"
+profile = "minimal"
+components = ["rustfmt"]
+targets = ["x86_64-unknown-none"]
