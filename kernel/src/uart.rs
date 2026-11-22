@@ -2,33 +2,43 @@
 
 //! ISA 16550 UARTs.
 //!
-//! COM1 (`0x3F8`) is the log. In QEMU its payload is escaped so a later
-//! kill sequence cannot be produced by ordinary log text: printable ASCII
-//! passes through, `\` becomes `\\`, and every other byte becomes `\xHH`.
-//! A newline is still a CR LF.
+//! COM1 (`0x3F8`) and COM2 (`0x2F8`) are programmed only when the `qemu`
+//! feature is on. That feature is the QEMU q35 build. It is not a PCIe
+//! serial driver, it does not record a card id, and it does not build the
+//! day-30 guest image, so it does not close C-1, T-3, or R-13.
 //!
-//! COM2 (`0x2F8`) is the QEMU-only port a host bridge may use later. This
-//! slice does not speak that protocol. Both ports leave the interrupt
-//! enable register at 0 and never read the receive buffer.
+//! COM1 is the log. Its payload is escaped so a later kill sequence cannot
+//! be produced by ordinary log text: printable ASCII passes through, `\`
+//! becomes `\\`, and every other byte becomes `\xHH`. A newline is still a
+//! CR LF. COM2 is the port a QEMU host bridge may use later. This slice does
+//! not speak that protocol. Both ports leave the interrupt enable register
+//! at 0 and never read the receive buffer.
 
+#[cfg(feature = "qemu")]
 use crate::x86::{inb, outb};
 
 const COM1_BASE: u16 = 0x3f8;
 const COM2_BASE: u16 = 0x2f8;
 
 pub fn init() {
-    init_port(COM1_BASE);
-    init_port(COM2_BASE);
+    #[cfg(feature = "qemu")]
+    {
+        init_port(COM1_BASE);
+        init_port(COM2_BASE);
+    }
 }
 
+#[cfg(feature = "qemu")]
 fn init_port(base: u16) {
-    outb(base + 1, 0x00);
-    outb(base + 3, 0x80);
-    outb(base + 0, 0x01);
-    outb(base + 1, 0x00);
-    outb(base + 3, 0x03);
-    outb(base + 2, 0xc7);
-    outb(base + 4, 0x0b);
+    unsafe {
+        outb(base + 1, 0x00);
+        outb(base + 3, 0x80);
+        outb(base + 0, 0x01);
+        outb(base + 1, 0x00);
+        outb(base + 3, 0x03);
+        outb(base + 2, 0xc7);
+        outb(base + 4, 0x0b);
+    }
 }
 
 /// Escaped COM1 log text.
@@ -104,12 +114,19 @@ fn hex(nibble: u8) -> u8 {
 }
 
 fn put(base: u16, byte: u8) {
-    let mut spins = 0u32;
-    while inb(base + 5) & 0x20 == 0 {
-        spins += 1;
-        if spins > 100_000 {
-            return;
+    #[cfg(feature = "qemu")]
+    unsafe {
+        let mut spins = 0u32;
+        while inb(base + 5) & 0x20 == 0 {
+            spins += 1;
+            if spins > 100_000 {
+                return;
+            }
         }
+        outb(base, byte);
     }
-    outb(base, byte);
+    #[cfg(not(feature = "qemu"))]
+    {
+        let _ = (base, byte);
+    }
 }

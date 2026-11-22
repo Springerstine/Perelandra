@@ -152,10 +152,15 @@ extern "C" fn exception_entry(frame: *mut Saved) {
     let vector = unsafe { (*frame).vector };
     if vector == 3 {
         BREAKPOINT_HITS.fetch_add(1, Ordering::Release);
-        // `exception_entry` returns `()`. Drop caller-saved rax so a stub
-        // that restores rsp from rax cannot survive this return.
+        // `exception_entry` returns `()`. Zero caller-saved rax and tell
+        // LLVM it was written. A bare `mov rax` without an output operand
+        // is undefined behaviour.
         unsafe {
-            core::arch::asm!("mov rax, 0", options(nomem, nostack, preserves_flags),);
+            core::arch::asm!(
+                "mov rax, 0",
+                out("rax") _,
+                options(nomem, nostack, preserves_flags),
+            );
         }
         return;
     }

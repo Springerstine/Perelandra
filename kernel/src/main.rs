@@ -23,9 +23,16 @@ const EXIT_FAIL: u32 = 0x11;
 
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
+    if !x86::cli_and_if_clear() {
+        uart::init();
+        uart::com1_log("perelandra: if set at entry\n");
+        x86::debug_exit(EXIT_FAIL);
+    }
+    x86::mask_pic();
     uart::init();
     uart::com1_log("perelandra: hello from COM1\n");
     uart::com1_log("perelandra: COM1 0x3F8 COM2 0x2F8\n");
+    uart::com1_log("perelandra: if clear pic masked\n");
     uart::com2_raw(b"perelandra: COM2 ready\r\n");
 
     if let Err(err) = gdt::init() {
