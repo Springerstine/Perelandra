@@ -97,6 +97,41 @@ pub fn com1_hex_u64(value: u64) {
     }
 }
 
+/// One COM1 line for a CPU. The lock covers the whole line so two CPUs
+/// do not split it.
+pub fn com1_cpu_report(index: u64, lapic: u32, bsp: bool) {
+    lock_com1();
+    com1_log("perelandra: cpu ");
+    com1_dec(index);
+    com1_log(" lapic ");
+    com1_hex_u32(lapic);
+    if bsp {
+        com1_log(" bsp");
+    }
+    com1_log("\n");
+    unlock_com1();
+}
+
+static COM1_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn lock_com1() {
+    while COM1_LOCK
+        .compare_exchange_weak(
+            false,
+            true,
+            core::sync::atomic::Ordering::Acquire,
+            core::sync::atomic::Ordering::Relaxed,
+        )
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+}
+
+fn unlock_com1() {
+    COM1_LOCK.store(false, core::sync::atomic::Ordering::Release);
+}
+
 /// Raw COM2 bytes. No escape layer: the bridge will frame this port itself.
 pub fn com2_raw(bytes: &[u8]) {
     for byte in bytes {

@@ -92,6 +92,20 @@ static MEMMAP_REQUEST: BootCell<Request> = BootCell::new(Request {
 });
 
 #[used]
+#[unsafe(link_section = ".limine_requests")]
+static MP_REQUEST: BootCell<MpRequest> = BootCell::new(MpRequest {
+    id: [
+        0xc7b1dd30df4c8b88,
+        0x0a82e883a194f07b,
+        0x95a67b819a1b857e,
+        0xa0b61b723b6a73e0,
+    ],
+    revision: 0,
+    response: 0,
+    flags: 0,
+});
+
+#[used]
 #[unsafe(link_section = ".limine_requests_end_marker")]
 static END_MARKER: [u64; 2] = [0xadc0e0531bb10d03, 0x9572709f31764c62];
 
@@ -100,6 +114,14 @@ struct Request {
     id: [u64; 4],
     revision: u64,
     response: u64,
+}
+
+#[repr(C, align(8))]
+struct MpRequest {
+    id: [u64; 4],
+    revision: u64,
+    response: u64,
+    flags: u64,
 }
 
 #[repr(C, align(8))]
@@ -141,6 +163,7 @@ pub struct Framebuffer {
 
 const _: () = assert!(core::mem::size_of::<BootCell<Request>>() == core::mem::size_of::<Request>());
 const _: () = assert!(core::mem::align_of::<BootCell<Request>>() == 8);
+const _: () = assert!(core::mem::offset_of!(MpInfo, goto_address) == 16);
 const _: () = assert!(core::mem::size_of::<FramebufferResponse>() == 24);
 const _: () = assert!(core::mem::size_of::<Framebuffer>() == 88);
 const _: () = assert!(core::mem::offset_of!(Framebuffer, bpp) == 32);
@@ -300,6 +323,7 @@ pub fn base_revision_supported() -> bool {
         &raw const FRAMEBUFFER_REQUEST,
         &raw const HHDM_REQUEST,
         &raw const MEMMAP_REQUEST,
+        &raw const MP_REQUEST,
     ));
     word == 0
 }
@@ -322,4 +346,62 @@ unsafe fn read_memmap_response() -> Result<MemmapResponse, &'static str> {
 pub fn page_round_up(base: u64) -> Option<u64> {
     const PAGE: u64 = 4096;
     base.checked_add(PAGE - 1).map(|sum| sum & !(PAGE - 1))
+}
+
+#[repr(C)]
+struct MpResponse {
+    revision: u64,
+    flags: u32,
+    bsp_lapic_id: u32,
+    cpu_count: u64,
+    cpus: u64,
+}
+
+#[repr(C)]
+struct MpInfo {
+    _processor_id: u32,
+    lapic_id: u32,
+    _reserved: u64,
+    goto_address: u64,
+    _extra_argument: u64,
+}
+
+/// One Limine CPU record. `goto_address` is the field the BSP release-stores.
+pub struct MpCpu {
+    pub index: u64,
+    pub lapic_id: u32,
+    pub bsp: bool,
+    pub goto_address: *mut u64,
+}
+
+/// Copy the MP table. `flags` on the request is 0, so x2APIC stays off.
+pub fn copy_mp(out: &mut [MpCpu]) -> Result<usize, &'static str> {
+    unsafe {
+        let req = MP_REQUEST.as_ptr();
+        let response_addr = core::ptr::read_volatile(&raw const (*req).response);
+        if response_addr == 0 {
+            return Err("no mp");
+        }
+        let response = core::ptr::read_volatile(response_addr as *const MpResponse);
+        if response.cpu_count == 0 || response.cpus == 0 {
+            return Err("empty mp");
+        }
+        if response.cpu_count as usize > out.len() {
+            return Err("mp cpu count");
+        }
+        for i in 0..response.cpu_count as usize {
+            let info = core::ptr::read_volatile((response.cpus as *const u64).add(i));
+            if info == 0 {
+                return Err("mp cpu hole");
+            }
+            let cpu = core::ptr::read_volatile(info as *const MpInfo);
+            out[i] = MpCpu {
+                index: i as u64,
+                lapic_id: cpu.lapic_id,
+                bsp: cpu.lapic_id == response.bsp_lapic_id,
+                goto_address: (info as *mut u8).add(16) as *mut u64,
+            };
+        }
+        Ok(response.cpu_count as usize)
+    }
 }

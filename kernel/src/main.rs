@@ -11,6 +11,7 @@ mod gdt;
 mod heap;
 mod idt;
 mod limine_req;
+mod mp;
 mod paging;
 mod uart;
 mod x86;
@@ -94,6 +95,13 @@ extern "C" fn kernel_main() -> ! {
 
     if let Err(err) = avx::init() {
         uart::com1_log("perelandra: avx2 ");
+        uart::com1_log(err);
+        uart::com1_log("\n");
+        x86::debug_exit(EXIT_FAIL);
+    }
+
+    if let Err(err) = mp::start() {
+        uart::com1_log("perelandra: mp ");
         uart::com1_log(err);
         uart::com1_log("\n");
         x86::debug_exit(EXIT_FAIL);
