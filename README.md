@@ -1,6 +1,6 @@
 # Perelandra
 
-Perelandra is an AI-native x86-64 operating system written in Rust. This tree boots a `no_std` kernel with Limine on QEMU q35 + OVMF. COM1 (`0x3F8`) is the log, COM2 (`0x2F8`) is the QEMU-only 16550 a host bridge may use later, and the kernel draws one status line on the Limine framebuffer.
+Perelandra is an AI-native x86-64 operating system written in Rust. This tree boots a `no_std` kernel with Limine on QEMU q35 + OVMF. The BSP loads its own GDT, IDT, and TSS. COM1 (`0x3F8`) is the log, COM2 (`0x2F8`) is the QEMU-only 16550 a host bridge may use later, and the kernel draws one status line on the Limine framebuffer.
 
 The code is dual-licensed under MIT OR Apache-2.0. See [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE).
 
@@ -52,6 +52,9 @@ COM1 (ISA 0x3F8, 115200 8N1) is stdout. Log text is escaped: printable ASCII pas
 ```text
 perelandra: hello from COM1
 perelandra: COM1 0x3F8 COM2 0x2F8
+perelandra: gdt limit 39 cs 0x00000008 tr 0x00000018 tss limit 103 iopb 104 iopl 0
+perelandra: idt limit 4095
+perelandra: idt breakpoint handled
 perelandra: kernel band "perelandra kernel band" <width>x<height>
 perelandra: band pixel 0x........ glyph 0x........ ok
 perelandra: limine base revision 6

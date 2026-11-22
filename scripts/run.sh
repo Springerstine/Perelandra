@@ -172,6 +172,14 @@ if ! grep -F "perelandra: hello from COM1" "$log" >/dev/null; then
     echo "COM1 log has no hello line" >&2
     exit 1
 fi
+if ! grep -F "tss limit 103 iopb 104 iopl 0" "$log" >/dev/null; then
+    echo "COM1 log has no GDT/TSS line" >&2
+    exit 1
+fi
+if ! grep -F "perelandra: idt breakpoint handled" "$log" >/dev/null; then
+    echo "COM1 log has no IDT breakpoint line" >&2
+    exit 1
+fi
 if ! grep -F "perelandra: kernel band" "$log" >/dev/null; then
     echo "COM1 log has no kernel band line" >&2
     exit 1
