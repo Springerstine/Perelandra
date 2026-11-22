@@ -44,7 +44,10 @@ SECTIONS
     .data : {
         kernel_data_start = .;
         *(.data .data.*)
+        /* Keep .got here. An orphan .got shares .rodata's page, and Limine
+           rejects LOAD segments with different permissions on one page. */
         *(.got .got.*)
+        *(.got.plt)
         kernel_data_end = .;
     } :data
 

@@ -3,10 +3,11 @@
 //! BSP interrupt descriptor table.
 //!
 //! NMI, double fault, and machine check use dedicated IST stacks. Other
-//! vectors use the stack in effect at the interrupt. Interrupts stay masked;
-//! the bring-up check is a software breakpoint.
+//! vectors use the stack in effect at the interrupt. Interrupt gates clear
+//! IF, the common stub runs `cli`, and the handler rejects a set IF. The
+//! bring-up check is two software breakpoints that both return.
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::uart::{com1_dec, com1_log};
 use crate::x86;
@@ -17,7 +18,7 @@ const IST_NMI: u8 = 2;
 const IST_MACHINE_CHECK: u8 = 3;
 
 static mut IDT: [Entry; IDT_LEN] = [Entry::empty(); IDT_LEN];
-static BREAKPOINT_HIT: AtomicBool = AtomicBool::new(false);
+static BREAKPOINT_HITS: AtomicU32 = AtomicU32::new(0);
 
 core::arch::global_asm!(include_str!(concat!(env!("OUT_DIR"), "/isr_stubs.s")));
 
@@ -108,7 +109,7 @@ pub fn init() -> Result<(), &'static str> {
             idtr = in(reg) &idtr,
             options(readonly, preserves_flags, nostack),
         );
-        core::arch::asm!("int3");
+        core::arch::asm!("int3", "int3");
     }
 
     let mut idt_buf = [0u8; 10];
@@ -126,25 +127,53 @@ pub fn init() -> Result<(), &'static str> {
     if limit != (IDT_LEN * core::mem::size_of::<Entry>() - 1) as u16 {
         return Err("idt limit mismatch");
     }
-    if !BREAKPOINT_HIT.load(Ordering::Acquire) {
-        return Err("breakpoint was not delivered");
+    let hits = BREAKPOINT_HITS.load(Ordering::Acquire);
+    com1_log("perelandra: idt breakpoint handled ");
+    com1_dec(hits as u64);
+    com1_log("\n");
+    if hits < 2 {
+        return Err("breakpoint was not delivered twice");
     }
-    com1_log("perelandra: idt breakpoint handled\n");
     Ok(())
 }
 
 /// Common entry from every interrupt stub.
 #[unsafe(no_mangle)]
 extern "C" fn exception_entry(frame: *mut Saved) {
+    // Live IF, not the interrupted RFLAGS. An interrupt gate clears it, and
+    // the stub also runs `cli` before this call.
+    let flags = rflags();
+    if flags & 0x200 != 0 {
+        com1_log("perelandra: if set\n");
+        x86::debug_exit(0x11);
+    }
     // SAFETY: the stub passes the register frame it just built on the
     // interrupt stack. The frame lives until `iretq`.
     let vector = unsafe { (*frame).vector };
     if vector == 3 {
-        BREAKPOINT_HIT.store(true, Ordering::Release);
+        BREAKPOINT_HITS.fetch_add(1, Ordering::Release);
+        // `exception_entry` returns `()`. Drop caller-saved rax so a stub
+        // that restores rsp from rax cannot survive this return.
+        unsafe {
+            core::arch::asm!("mov rax, 0", options(nomem, nostack, preserves_flags),);
+        }
         return;
     }
     com1_log("perelandra: exception ");
     com1_dec(vector);
     com1_log("\n");
     x86::debug_exit(0x11);
+}
+
+fn rflags() -> u64 {
+    let flags: u64;
+    unsafe {
+        core::arch::asm!(
+            "pushfq",
+            "pop {flags}",
+            flags = out(reg) flags,
+            options(nomem, preserves_flags),
+        );
+    }
+    flags
 }
