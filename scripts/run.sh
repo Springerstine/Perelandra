@@ -319,6 +319,14 @@ if ! grep -E '^perelandra: cpu [01] lapic 0x[0-9a-f]{8} bsp(\\x0d)?$' "$log" >/d
     echo "COM1 log has no bootstrap CPU line" >&2
     exit 1
 fi
+if ! grep -F "io 0 mem 0 bm 0 cleared" "$log" >/dev/null; then
+    echo "COM1 log has no cleared PCI command read-back" >&2
+    exit 1
+fi
+if ! grep -E '^perelandra: pci readback ok cleared [1-9][0-9]*(\\x0d)?$' "$log" >/dev/null; then
+    echo "COM1 log has no PCI read-back line" >&2
+    exit 1
+fi
 if ! grep -F "perelandra: limine framebuffer revision " "$log" >/dev/null; then
     echo "COM1 log has no framebuffer revision" >&2
     exit 1
