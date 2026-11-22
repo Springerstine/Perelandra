@@ -27,9 +27,9 @@ Host tools: `rustup`, `qemu-system-x86_64`, OVMF, `sfdisk`, `mkfs.fat`, `mtools`
 That command:
 
 1. Checks the Limine 12.11.1 tarball and `BOOTX64.EFI` against `boot/limine.lock`.
-2. Builds the kernel: `cargo build --release --locked --target x86_64-unknown-none`.
+2. Builds the QEMU kernel: `cargo build --release --locked --target x86_64-unknown-none -p kernel --features qemu`.
 3. Writes a 64 MiB GPT disk with one EFI System Partition and the kernel on it.
-4. Copies `/usr/share/ovmf/OVMF.fd` (or `OVMF=`) into the 0700 run directory, checks that copy's sha256, and boots the copy.
+4. Copies `/usr/share/ovmf/OVMF.fd` (or `OVMF=`) into the 0700 run directory, checks that copy against `boot/ovmf.lock`, and boots the copy.
 5. Boots QEMU. With `/dev/kvm` openable, the script's argv is:
 
 ```text
@@ -48,11 +48,15 @@ qemu-system-x86_64 -machine q35 -smp 2 -bios "$RUNDIR/OVMF.fd" \
 
 Firmware boot uses a USB disk (`qemu-xhci` and `usb-storage`) so this OVMF build, which has no virtio-blk driver, can read the ESP. The guest has no NIC.
 
-COM1 (ISA 0x3F8, 115200 8N1) is stdout. Log text is escaped: printable ASCII passes through, `\` becomes `\\`, and any other byte becomes `\xHH`. A newline is still CR LF. A passing run prints:
+COM1 (ISA 0x3F8) and COM2 (ISA 0x2F8) are programmed only with `--features qemu`, and so is the write to port `0xF4`. That feature is the QEMU build. It does not close C-1, T-3, or R-13. `_start` runs `cli`, checks that IF is clear, and masks both 8259 controllers. There is no `sti`.
+
+The guest escapes COM1. The runner escapes both COM1 and COM2 again before the host terminal: printable ASCII passes through, `\` becomes `\\`, and any other byte becomes `\xHH`. A newline stays a newline. `build/com1.log` and `build/com2.log` each stop at 1 MiB. A passing run prints:
 
 ```text
 perelandra: hello from COM1
 perelandra: COM1 0x3F8 COM2 0x2F8
+perelandra: if clear pic masked
+perelandra: stack switch rsp <rsp> guard <guard> top <top>
 perelandra: gdt limit 39 cs 0x00000008 tr 0x00000018 tss limit 103 iopb 104 iopl 0
 perelandra: idt limit 4095
 perelandra: idt breakpoint handled 2
@@ -67,7 +71,7 @@ perelandra: band pixel 0x........ glyph 0x........ ok
 perelandra: limine base revision 6
 ```
 
-COM2 receives only `perelandra: COM2 ready`. The kernel paints that same band text on the framebuffer. QEMU exits 33, because the kernel writes `0x10` to port `0xF4` (`(0x10 << 1) | 1 = 33`). A panic writes `0x11` and QEMU exits 35. The script's wall clock is 90 seconds (`PERELANDRA_TIMEOUT`). Logs are `build/com1.log` and `build/com2.log`.
+COM2 receives only `perelandra: COM2 ready`. The kernel paints that same band text on the framebuffer. With `--features qemu`, QEMU exits 33 because the kernel writes `0x10` to port `0xF4` (`(0x10 << 1) | 1 = 33`). A panic writes `0x11` and QEMU exits 35. The script's wall clock is 90 seconds (`PERELANDRA_TIMEOUT`). `boot/limine.conf` sets `serial: yes` and `editor_enabled: no`.
 
 Without KVM the script uses `-accel tcg -cpu qemu64 -m 512M` so firmware memory init still finishes.
 
@@ -75,9 +79,11 @@ Without KVM the script uses `-accel tcg -cpu qemu64 -m 512M` so firmware memory 
 
 ```text
 kernel/          no_std kernel crate
-boot/limine.conf Limine menu (protocol: limine)
+boot/limine.conf Limine menu (serial on, editor off)
 boot/limine.lock pinned bootloader URL and hashes
+boot/ovmf.lock   pinned OVMF sha256
 scripts/run.sh   fetch, build, image, QEMU
+scripts/serial_text.py  host escape for COM1 and COM2
 ```
 
 There is no host bridge, disk driver, network stack, or model file in this tree.

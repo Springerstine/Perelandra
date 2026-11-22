@@ -7,7 +7,9 @@
 //! IF, the common stub runs `cli`, and the handler rejects a set IF. The
 //! bring-up check is two software breakpoints that both return.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+#[cfg(feature = "qemu")]
+use core::sync::atomic::AtomicBool;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::uart::{com1_dec, com1_log};
 use crate::x86;
@@ -19,11 +21,14 @@ const IST_MACHINE_CHECK: u8 = 3;
 
 static mut IDT: [Entry; IDT_LEN] = [Entry::empty(); IDT_LEN];
 static BREAKPOINT_HITS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "qemu")]
 static DF_TEST: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "qemu")]
 static DF_HITS: AtomicU32 = AtomicU32::new(0);
 
 core::arch::global_asm!(include_str!(concat!(env!("OUT_DIR"), "/isr_stubs.s")));
 
+#[cfg(feature = "qemu")]
 core::arch::global_asm!(
     r#"
 .section .text
@@ -41,8 +46,14 @@ stack_overflow_df_done:
 
 unsafe extern "C" {
     static isr_addrs: [u64; IDT_LEN];
+}
+
+#[cfg(feature = "qemu")]
+unsafe extern "C" {
     fn stack_overflow_df(bottom: u64);
     static stack_overflow_df_done: u8;
+    static kernel_stack_kernel: [u8; 0];
+    static kernel_stack_top: [u8; 0];
 }
 
 #[repr(C, packed)]
@@ -161,13 +172,22 @@ pub fn init() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Switch to `stack_bottom` and push. That page is the first byte of a
-/// stack frame whose page below is unmapped, so the push faults, and the
-/// fault frame does not fit either. The CPU delivers #DF on the IST stack.
-pub fn overflow_df_test(stack_bottom: u64) -> Result<(), &'static str> {
+/// Overflow the stack `_start` is running on.
+///
+/// `rsp` must already sit in the 16 KiB kernel stack. The push moves to
+/// that stack's bottom, so the store and the #PF frame both land in the
+/// unmapped guard. #DF is delivered on IST1. Resuming is a QEMU test only.
+#[cfg(feature = "qemu")]
+pub fn overflow_df_test() -> Result<(), &'static str> {
+    let bottom = &raw const kernel_stack_kernel as u64;
+    let top = &raw const kernel_stack_top as u64;
+    let rsp = read_rsp();
+    if rsp <= bottom || rsp > top {
+        return Err("overflow is not on the live kernel stack");
+    }
     DF_HITS.store(0, Ordering::Relaxed);
     DF_TEST.store(true, Ordering::Release);
-    unsafe { stack_overflow_df(stack_bottom) };
+    unsafe { stack_overflow_df(bottom) };
     let hits = DF_HITS.load(Ordering::Acquire);
     com1_log("perelandra: stack overflow df ");
     com1_dec(hits as u64);
@@ -176,6 +196,19 @@ pub fn overflow_df_test(stack_bottom: u64) -> Result<(), &'static str> {
         return Err("stack overflow did not double-fault");
     }
     Ok(())
+}
+
+#[cfg(feature = "qemu")]
+fn read_rsp() -> u64 {
+    let rsp: u64;
+    unsafe {
+        core::arch::asm!(
+            "mov {rsp}, rsp",
+            rsp = out(reg) rsp,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    rsp
 }
 
 /// Common entry from every interrupt stub.
@@ -191,11 +224,14 @@ extern "C" fn exception_entry(frame: *mut Saved) {
     // SAFETY: the stub passes the register frame it just built on the
     // interrupt stack. The frame lives until `iretq`.
     let vector = unsafe { (*frame).vector };
+    // The resume path exists only in the QEMU build. A real PC does not
+    // catch a test #DF and return.
+    #[cfg(feature = "qemu")]
     if vector == 8 && DF_TEST.load(Ordering::Acquire) {
         DF_TEST.store(false, Ordering::Release);
         DF_HITS.fetch_add(1, Ordering::Release);
-        // r11 is the rsp from before the overflow. iretq lands on `ret`
-        // with that stack, which still holds this function's return address.
+        // r11 is the live rsp from before the overflow. iretq lands on
+        // `ret` with that stack, which still holds the return address.
         unsafe {
             let safe = (*frame)._r11;
             (*frame).rip = &raw const stack_overflow_df_done as u64;
@@ -205,10 +241,15 @@ extern "C" fn exception_entry(frame: *mut Saved) {
     }
     if vector == 3 {
         BREAKPOINT_HITS.fetch_add(1, Ordering::Release);
-        // `exception_entry` returns `()`. Drop caller-saved rax so a stub
-        // that restores rsp from rax cannot survive this return.
+        // `exception_entry` returns `()`. Zero caller-saved rax and tell
+        // LLVM it was written. A bare `mov rax` without an output operand
+        // is undefined behaviour.
         unsafe {
-            core::arch::asm!("mov rax, 0", options(nomem, nostack, preserves_flags),);
+            core::arch::asm!(
+                "mov rax, 0",
+                out("rax") _,
+                options(nomem, nostack, preserves_flags),
+            );
         }
         return;
     }

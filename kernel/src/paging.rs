@@ -64,11 +64,6 @@ unsafe extern "C" {
     static kernel_stacks_end: [u8; 0];
 }
 
-/// Lowest byte of the kernel RSP0 stack. The page below it is unmapped.
-pub fn kernel_stack_bottom() -> u64 {
-    sym(&raw const kernel_stack_kernel)
-}
-
 struct Taken {
     spans: [(u64, u64); 8],
     len: usize,
@@ -106,11 +101,10 @@ pub fn init() -> Result<(), &'static str> {
     )?;
     map_kernel(hhdm, pml4, guard, &mut taken, &regions[..count])?;
     enable_wp();
-    enable_pge()?;
 
-    // SAFETY: PML4 is an identity of the tables just built. Interrupts are
-    // still masked. The stack, GDT, and IDT stay mapped. WP and PGE are
-    // already set, so this load honours both.
+    // SAFETY: PML4 is the tables just built. Interrupts are still masked.
+    // The kernel stack, GDT, and IDT stay mapped. PGE is set after this
+    // load, so the first fill is not global.
     unsafe {
         core::arch::asm!(
             "mov cr3, {pml4}",
@@ -118,6 +112,7 @@ pub fn init() -> Result<(), &'static str> {
             options(nostack, preserves_flags),
         );
     }
+    enable_pge()?;
 
     report(pml4, hhdm, guard)?;
     reject_write_exec()?;
@@ -496,15 +491,27 @@ fn check_stacks(hhdm: u64) -> Result<(), &'static str> {
     check_stack(
         &raw const kernel_guard_kernel,
         &raw const kernel_stack_kernel,
+        4,
         hhdm,
     )?;
-    check_stack(&raw const kernel_guard_df, &raw const kernel_stack_df, hhdm)?;
+    check_stack(
+        &raw const kernel_guard_df,
+        &raw const kernel_stack_df,
+        1,
+        hhdm,
+    )?;
     check_stack(
         &raw const kernel_guard_nmi,
         &raw const kernel_stack_nmi,
+        1,
         hhdm,
     )?;
-    check_stack(&raw const kernel_guard_mc, &raw const kernel_stack_mc, hhdm)?;
+    check_stack(
+        &raw const kernel_guard_mc,
+        &raw const kernel_stack_mc,
+        1,
+        hhdm,
+    )?;
     com1_log("perelandra: stack guards kernel ");
     com1_hex_u64(sym(&raw const kernel_guard_kernel));
     com1_log(" df ");
@@ -520,19 +527,25 @@ fn check_stacks(hhdm: u64) -> Result<(), &'static str> {
 fn check_stack(
     guard: *const [u8; 0],
     stack: *const [u8; 0],
+    pages: u64,
     hhdm: u64,
 ) -> Result<(), &'static str> {
     let guard = sym(guard);
     let stack = sym(stack);
-    if stack != guard.wrapping_add(PAGE) || stack & (PAGE - 1) != 0 {
+    if pages == 0 || stack != guard.wrapping_add(PAGE) || stack & (PAGE - 1) != 0 {
         return Err("stack is not above its guard");
     }
     if leaf_flags(guard, hhdm).is_some() {
         return Err("stack guard is mapped");
     }
-    let leaf = leaf_flags(stack, hhdm).ok_or("stack is unmapped")?;
-    if leaf & PRESENT == 0 || leaf & WRITE == 0 || leaf & NX == 0 || leaf & GLOBAL == 0 {
-        return Err("stack flags");
+    let mut page = stack;
+    let end = stack.wrapping_add(pages * PAGE);
+    while page < end {
+        let leaf = leaf_flags(page, hhdm).ok_or("stack is unmapped")?;
+        if leaf & PRESENT == 0 || leaf & WRITE == 0 || leaf & NX == 0 || leaf & GLOBAL == 0 {
+            return Err("stack flags");
+        }
+        page = page.wrapping_add(PAGE);
     }
     Ok(())
 }

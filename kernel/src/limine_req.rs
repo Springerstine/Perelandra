@@ -6,9 +6,10 @@
 //! revision (0 through 5 are deprecated). The bootloader zeroes the third
 //! word of the tag when it honours that revision.
 //!
-//! Every request the bootloader writes is a [`BootCell`]. Those statics are
-//! not immutable: a store to an immutable static would be undefined
-//! behaviour. Markers the bootloader only reads stay ordinary statics.
+//! Requests the bootloader writes are one `BootCell` (`UnsafeCell`) type, not
+//! plain immutable statics. A bootloader store to an immutable static would
+//! be undefined behaviour. Each cell is read only through volatile raw
+//! pointers. Markers the bootloader only reads stay ordinary statics.
 //! Response revisions are read before any field that a later revision adds.
 
 /// Newest base revision implemented by Limine 12.11.1.

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 # Build the kernel, pack a USB disk image, and boot it on QEMU q35 + OVMF.
 # COM1 is stdout. COM2 is a UNIX-socket 16550 with no host bridge on the other end.
+# Guest bytes are escaped before they reach the terminal. Each log stops at 1 MiB.
 
 set -euo pipefail
 
@@ -11,6 +12,8 @@ cd "$root"
 lock="$root/boot/limine.lock"
 build="$root/build"
 timeout_s="${PERELANDRA_TIMEOUT:-90}"
+# Escaped host logs stop at 1 MiB of guest text.
+log_cap=$((1024 * 1024))
 
 pin() {
     sed -n "s/^$1=//p" "$lock" | head -n 1
@@ -44,12 +47,19 @@ url=$(pin url)
 sum=$(pin sha256)
 efi_name=$(pin efi)
 efi_sum=$(pin efi_sha256)
+case "$url" in
+    https://*) ;;
+    *)
+        echo "Limine URL is not https: ${url}" >&2
+        exit 1
+        ;;
+esac
 
 mkdir -p "$build/limine"
 tarball="$build/limine/limine-binary.tar.xz"
 if [[ ! -f "$tarball" ]] || ! echo "${sum}  ${tarball}" | sha256sum -c - >/dev/null 2>&1; then
     echo "fetching Limine ${version}"
-    curl -fsSL -o "${tarball}.partial" "$url"
+    curl --proto '=https' --tlsv1.2 --proto-redir '=https' -fsSL -o "${tarball}.partial" "$url"
     mv "${tarball}.partial" "$tarball"
 fi
 echo "${sum}  ${tarball}" | sha256sum -c -
@@ -59,9 +69,9 @@ efi="$build/limine/limine-binary/${efi_name}"
 echo "${efi_sum}  ${efi}" | sha256sum -c -
 
 if [[ "$profile" == "release" ]]; then
-    cargo build --release --locked --target x86_64-unknown-none
+    cargo build --release --locked --target x86_64-unknown-none -p kernel --features qemu
 else
-    cargo build --locked --target x86_64-unknown-none
+    cargo build --locked --target x86_64-unknown-none -p kernel --features qemu
 fi
 kernel="$root/target/x86_64-unknown-none/${profile}/kernel"
 if [[ ! -f "$kernel" ]]; then
@@ -110,24 +120,34 @@ if [[ -z "$ovmf" || ! -f "$ovmf" ]]; then
     echo "OVMF.fd not found; set OVMF=/path/to/OVMF.fd" >&2
     exit 1
 fi
+ovmf_sum=$(sed -n 's/^sha256=//p' "$root/boot/ovmf.lock" | head -n 1)
+if [[ -z "$ovmf_sum" ]]; then
+    echo "boot/ovmf.lock has no sha256" >&2
+    exit 1
+fi
 
 # COM2 socket for the later QEMU-only host bridge. Nothing speaks the
 # bridge protocol. The directory is per-run, mode 0700, and not under /tmp.
 umask 077
 rundir=$(mktemp -d "${XDG_RUNTIME_DIR:-$HOME}/perelandra.XXXXXX")
 chmod 0700 "$rundir"
-# Boot the copy in this directory, not the system path. The hash is of the
-# copy. The pin is the Ubuntu OVMF image named in README.md.
+cleanup() {
+    if [[ -n "${reader:-}" ]]; then
+        kill "$reader" 2>/dev/null || true
+    fi
+    rm -rf "$rundir"
+}
+# The trap is armed before the copy is hashed, so a bad hash still deletes it.
+trap cleanup EXIT
 ovmf_copy="$rundir/OVMF.fd"
-ovmf_pin=7104ea759145e347d036a48045c38a7c24fb8885b314a9366f61e5b682429186
 cp -- "$ovmf" "$ovmf_copy"
-echo "${ovmf_pin}  ${ovmf_copy}" | sha256sum -c -
+echo "${ovmf_sum}  ${ovmf_copy}" | sha256sum -c -
 echo "ovmf copy: ${ovmf_copy}"
 com2_log="$build/com2.log"
 : >"$com2_log"
-python3 - "$rundir/com2.sock" "$com2_log" <<'PY' &
+python3 - "$rundir/com2.sock" "$com2_log" "$log_cap" <<'PY' &
 import socket, sys, time
-path, out = sys.argv[1], sys.argv[2]
+path, out, cap = sys.argv[1], sys.argv[2], int(sys.argv[3])
 deadline = time.time() + 30
 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 while True:
@@ -138,19 +158,21 @@ while True:
         if time.time() > deadline:
             sys.exit(1)
         time.sleep(0.02)
+written = 0
 with open(out, "wb") as fh:
     while True:
         data = sock.recv(4096)
         if not data:
             break
-        fh.write(data)
+        if written >= cap:
+            continue
+        room = cap - written
+        chunk = data[:room]
+        fh.write(chunk)
+        fh.flush()
+        written += len(chunk)
 PY
 reader=$!
-cleanup() {
-    kill "$reader" 2>/dev/null || true
-    rm -rf "$rundir"
-}
-trap cleanup EXIT
 
 qemu=(
     qemu-system-x86_64
@@ -181,14 +203,22 @@ log="$build/com1.log"
 : >"$log"
 echo "qemu: ${qemu[*]}"
 set +e
-timeout --foreground "$timeout_s" "${qemu[@]}" 2>&1 | tee "$log"
-qemu_status=${PIPESTATUS[0]}
+timeout --foreground "$timeout_s" "${qemu[@]}" 2>&1 \
+    | python3 -u "$root/scripts/serial_text.py" filter "$log_cap" \
+    | tee "$log"
+pipe_status=("${PIPESTATUS[@]}")
 set -e
+qemu_status=${pipe_status[0]}
+filter_status=${pipe_status[1]}
+if [[ "$filter_status" -ne 0 ]]; then
+    echo "COM1 escape filter failed: ${filter_status}" >&2
+    exit 1
+fi
 
 wait "$reader" || true
 echo "qemu exit: ${qemu_status}"
-echo "---- COM2 ----"
-cat "$com2_log"
+echo "---- COM2 (escaped) ----"
+python3 -u "$root/scripts/serial_text.py" print "$com2_log" "$log_cap"
 if ! grep -F "perelandra: hello from COM1" "$log" >/dev/null; then
     echo "COM1 log has no hello line" >&2
     exit 1
@@ -197,7 +227,9 @@ if ! grep -F "tss limit 103 iopb 104 iopl 0" "$log" >/dev/null; then
     echo "COM1 log has no GDT/TSS line" >&2
     exit 1
 fi
-if ! grep -F "perelandra: idt breakpoint handled 2" "$log" >/dev/null; then
+# Anchor the count. A fixed-string search for "handled 2" also matches
+# "handled 20". The host escape writes CR as the four characters \x0d.
+if ! grep -E '^perelandra: idt breakpoint handled 2(\\x0d)?$' "$log" >/dev/null; then
     echo "COM1 log has no two-breakpoint line" >&2
     exit 1
 fi
@@ -207,6 +239,10 @@ if ! grep -F "perelandra: paging pg 1 pae 1 nx 1" "$log" | grep -F "wp 1" | grep
 fi
 if ! grep -F "perelandra: w+x rejected" "$log" >/dev/null; then
     echo "COM1 log has no W+X rejection" >&2
+    exit 1
+fi
+if ! grep -F "perelandra: stack switch rsp " "$log" >/dev/null; then
+    echo "COM1 log has no kernel stack switch" >&2
     exit 1
 fi
 if ! grep -F "perelandra: stack guards kernel " "$log" >/dev/null; then

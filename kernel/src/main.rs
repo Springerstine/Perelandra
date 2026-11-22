@@ -16,16 +16,50 @@ mod x86;
 
 use core::panic::PanicInfo;
 
+const KERNEL_STACK_BYTES: u64 = 16 * 1024;
+
+unsafe extern "C" {
+    static kernel_guard_kernel: [u8; 0];
+    static kernel_stack_kernel: [u8; 0];
+    static kernel_stack_top: [u8; 0];
+}
+
 /// Guest success code for `isa-debug-exit`. QEMU exits with `(0x10 << 1) | 1` = 33.
 const EXIT_OK: u32 = 0x10;
 /// Guest failure code. QEMU exits with `(0x11 << 1) | 1` = 35.
 const EXIT_FAIL: u32 = 0x11;
 
+/// Limine enters here on its own stack. Leave that stack before any Rust
+/// frame is built, and run the kernel on the guarded 16 KiB stack.
+#[unsafe(naked)]
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
+    core::arch::naked_asm!(
+        "lea rsp, [{top}]",
+        "call {main}",
+        "ud2",
+        top = sym kernel_stack_top,
+        main = sym kernel_main,
+    );
+}
+
+extern "C" fn kernel_main() -> ! {
+    if !x86::cli_and_if_clear() {
+        uart::init();
+        uart::com1_log("perelandra: if set at entry\n");
+        x86::debug_exit(EXIT_FAIL);
+    }
+    x86::mask_pic();
     uart::init();
     uart::com1_log("perelandra: hello from COM1\n");
     uart::com1_log("perelandra: COM1 0x3F8 COM2 0x2F8\n");
+    uart::com1_log("perelandra: if clear pic masked\n");
+    if let Err(err) = log_stack_switch() {
+        uart::com1_log("perelandra: stack ");
+        uart::com1_log(err);
+        uart::com1_log("\n");
+        x86::debug_exit(EXIT_FAIL);
+    }
     uart::com2_raw(b"perelandra: COM2 ready\r\n");
 
     if let Err(err) = gdt::init() {
@@ -48,7 +82,8 @@ pub extern "C" fn _start() -> ! {
         x86::debug_exit(EXIT_FAIL);
     }
 
-    if let Err(err) = idt::overflow_df_test(paging::kernel_stack_bottom()) {
+    #[cfg(feature = "qemu")]
+    if let Err(err) = idt::overflow_df_test() {
         uart::com1_log("perelandra: stack ");
         uart::com1_log(err);
         uart::com1_log("\n");
@@ -82,4 +117,33 @@ fn panic(_info: &PanicInfo) -> ! {
     uart::init();
     uart::com1_log("perelandra: panic\n");
     x86::debug_exit(EXIT_FAIL);
+}
+
+fn log_stack_switch() -> Result<(), &'static str> {
+    let rsp: u64;
+    unsafe {
+        core::arch::asm!(
+            "mov {rsp}, rsp",
+            rsp = out(reg) rsp,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    let guard = &raw const kernel_guard_kernel as u64;
+    let bottom = &raw const kernel_stack_kernel as u64;
+    let top = &raw const kernel_stack_top as u64;
+    uart::com1_log("perelandra: stack switch rsp ");
+    uart::com1_hex_u64(rsp);
+    uart::com1_log(" guard ");
+    uart::com1_hex_u64(guard);
+    uart::com1_log(" top ");
+    uart::com1_hex_u64(top);
+    uart::com1_log("\n");
+    if bottom != guard.wrapping_add(4096)
+        || top.wrapping_sub(bottom) < KERNEL_STACK_BYTES
+        || rsp <= bottom
+        || rsp > top
+    {
+        return Err("rsp is not on the kernel stack");
+    }
+    Ok(())
 }
