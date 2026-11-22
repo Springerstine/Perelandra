@@ -7,8 +7,10 @@
 
 mod band;
 mod gdt;
+mod heap;
 mod idt;
 mod limine_req;
+mod paging;
 mod uart;
 mod x86;
 
@@ -34,6 +36,13 @@ pub extern "C" fn _start() -> ! {
     }
     if let Err(err) = idt::init() {
         uart::com1_log("perelandra: idt ");
+        uart::com1_log(err);
+        uart::com1_log("\n");
+        x86::debug_exit(EXIT_FAIL);
+    }
+
+    if let Err(err) = paging::init() {
+        uart::com1_log("perelandra: memory ");
         uart::com1_log(err);
         uart::com1_log("\n");
         x86::debug_exit(EXIT_FAIL);
