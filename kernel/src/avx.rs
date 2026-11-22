@@ -6,6 +6,8 @@
 //! CR4.OSXSAVE, then XSETBV XCR0 bits 0–2. The APs do this on day 7.
 //! The kernel stays SIMD-free; this only turns the CPU state on.
 
+use core::arch::x86_64::__cpuid_count;
+
 use crate::uart::{com1_hex_u32, com1_log};
 
 const XSAVE: u32 = 1 << 26;
@@ -28,6 +30,10 @@ pub fn init() -> Result<(), &'static str> {
     }
     if !avx2_supported() {
         return Err("avx2 is not available");
+    }
+    // CPUID.0DH.0:EAX lists the XCR0 bits this CPU allows XSETBV to set.
+    if !xcr0_low_supported() {
+        return Err("xcr0 bits 0-2 are not supported");
     }
 
     set_cr4_osxsave();
@@ -59,6 +65,15 @@ fn avx2_supported() -> bool {
         return false;
     }
     cpuid(7, 0).1 & AVX2 != 0
+}
+
+fn xcr0_low_supported() -> bool {
+    let (max, _, _, _) = cpuid(0, 0);
+    if max < 0x0d {
+        return false;
+    }
+    let (eax, _, _, _) = cpuid(0x0d, 0);
+    eax & 0b111 == 0b111
 }
 
 fn set_cr4_osxsave() {
@@ -113,30 +128,8 @@ fn read_cr4() -> u64 {
     value
 }
 
-/// CPUID with `rbx` saved in `r11` and the four results copied to `r8`–`r11`
-/// before `rbx` is restored. `cpuid` itself writes `ebx`.
+/// `CPUID` through the standard intrinsic, which names every register it writes.
 fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
-    let eax: u64;
-    let ebx: u64;
-    let ecx: u64;
-    let edx: u64;
-    unsafe {
-        core::arch::asm!(
-            "mov r11, rbx",
-            "cpuid",
-            "mov r8, rax",
-            "mov r9, rbx",
-            "mov r10, rcx",
-            "mov rbx, r11",
-            "mov r11, rdx",
-            inout("eax") leaf => _,
-            inout("ecx") subleaf => _,
-            out("r8") eax,
-            out("r9") ebx,
-            out("r10") ecx,
-            out("r11") edx,
-            options(nostack, preserves_flags, nomem),
-        );
-    }
-    (eax as u32, ebx as u32, ecx as u32, edx as u32)
+    let result = __cpuid_count(leaf, subleaf);
+    (result.eax, result.ebx, result.ecx, result.edx)
 }
