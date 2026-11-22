@@ -29,6 +29,16 @@ done
 
 echo "rustc: $(rustc --version)"
 
+profile="${PERELANDRA_PROFILE:-release}"
+case "$profile" in
+    release | debug) ;;
+    *)
+        echo "PERELANDRA_PROFILE must be release or debug" >&2
+        exit 1
+        ;;
+esac
+echo "profile: ${profile}"
+
 version=$(pin version)
 url=$(pin url)
 sum=$(pin sha256)
@@ -48,8 +58,12 @@ tar -xJf "$tarball" -C "$build/limine" "limine-binary/${efi_name}"
 efi="$build/limine/limine-binary/${efi_name}"
 echo "${efi_sum}  ${efi}" | sha256sum -c -
 
-cargo build --release --locked --target x86_64-unknown-none
-kernel="$root/target/x86_64-unknown-none/release/kernel"
+if [[ "$profile" == "release" ]]; then
+    cargo build --release --locked --target x86_64-unknown-none
+else
+    cargo build --locked --target x86_64-unknown-none
+fi
+kernel="$root/target/x86_64-unknown-none/${profile}/kernel"
 if [[ ! -f "$kernel" ]]; then
     echo "kernel ELF missing: $kernel" >&2
     exit 1
@@ -172,6 +186,14 @@ if ! grep -F "perelandra: hello from COM1" "$log" >/dev/null; then
     echo "COM1 log has no hello line" >&2
     exit 1
 fi
+if ! grep -F "tss limit 103 iopb 104 iopl 0" "$log" >/dev/null; then
+    echo "COM1 log has no GDT/TSS line" >&2
+    exit 1
+fi
+if ! grep -F "perelandra: idt breakpoint handled 2" "$log" >/dev/null; then
+    echo "COM1 log has no two-breakpoint line" >&2
+    exit 1
+fi
 if ! grep -F "perelandra: kernel band" "$log" >/dev/null; then
     echo "COM1 log has no kernel band line" >&2
     exit 1
@@ -188,4 +210,4 @@ if [[ "$qemu_status" -ne 33 ]]; then
     echo "expected QEMU exit 33 (guest wrote 0x10), got ${qemu_status}" >&2
     exit 1
 fi
-echo "ok: COM1 hello, kernel band, COM2 ready, QEMU exit 33"
+echo "ok: COM1 hello, two breakpoints, kernel band, COM2 ready, QEMU exit 33"

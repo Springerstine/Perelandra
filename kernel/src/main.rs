@@ -6,6 +6,8 @@
 #![no_main]
 
 mod band;
+mod gdt;
+mod idt;
 mod limine_req;
 mod uart;
 mod x86;
@@ -23,6 +25,19 @@ pub extern "C" fn _start() -> ! {
     uart::com1_log("perelandra: hello from COM1\n");
     uart::com1_log("perelandra: COM1 0x3F8 COM2 0x2F8\n");
     uart::com2_raw(b"perelandra: COM2 ready\r\n");
+
+    if let Err(err) = gdt::init() {
+        uart::com1_log("perelandra: gdt ");
+        uart::com1_log(err);
+        uart::com1_log("\n");
+        x86::debug_exit(EXIT_FAIL);
+    }
+    if let Err(err) = idt::init() {
+        uart::com1_log("perelandra: idt ");
+        uart::com1_log(err);
+        uart::com1_log("\n");
+        x86::debug_exit(EXIT_FAIL);
+    }
 
     if let Err(err) = band::draw() {
         uart::com1_log("perelandra: band ");
