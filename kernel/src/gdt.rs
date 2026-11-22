@@ -92,7 +92,8 @@ unsafe fn load() {
             data_sel = in(reg) KERNEL_DATA as u16,
             tss = in(reg) TSS_SELECTOR,
             data = out(reg) _,
-            tmp = lateout(reg) _,
+            // Written by `lea` before `data_sel` and `tss` are read.
+            tmp = out(reg) _,
         );
     }
 }
@@ -105,7 +106,8 @@ unsafe fn clear_iopl() {
             "and {flags}, {mask}",
             "push {flags}",
             "popfq",
-            flags = lateout(reg) _,
+            // Written by `pop` before `mask` is read.
+            flags = out(reg) _,
             mask = in(reg) !0x3000u64,
         );
     }
