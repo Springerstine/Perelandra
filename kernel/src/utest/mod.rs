@@ -11,8 +11,9 @@
 //!   Dispatch must copy through [`crate::uaccess`] so #PF recovery returns
 //!   [`crate::syscall::ERR_FAULT`].
 //!
-//! `kernel_main` does not call this module. IDT and syscall wiring are
-//! orchestrator integration requests.
+//! `kernel_main` calls [`run`] after the scheduler AVX probe. IDT and
+//! syscall dispatch already resume this harness on a ring-3 fault or
+//! `SYS_THREAD_EXIT`.
 
 #![allow(dead_code)]
 
@@ -482,8 +483,7 @@ pub fn last_result() -> TestResult {
     unsafe { LAST }
 }
 
-/// Keep the Wave 2 entry points in the release image. `kernel_main` does
-/// not call them.
+/// Keep the ring-3 harness entry points in the release image.
 #[used]
 static KEEP_RUN: fn() -> Result<(), &'static str> = run;
 #[used]

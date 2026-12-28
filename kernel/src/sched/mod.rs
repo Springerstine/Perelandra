@@ -11,12 +11,13 @@
 //! Spinlock order, never reversed:
 //! scheduler → capability → address_space → frame_allocator.
 //! A holder may take a later lock. Taking an earlier lock while a later
-//! lock is held is a fault. Spinlocks disable local interrupts. No
-//! allocation in IRQ handlers.
+//! lock is held is a fault. The scheduler lock disables local interrupts
+//! for the hold. [`SHOOT_LOCK`] keeps IF=1 while spinning so a remote
+//! shootdown IPI is not lost. No allocation in IRQ handlers.
 //!
-//! `kernel_main` does not call this module. IDT wiring of
-//! [`on_lapic_timer`] and [`on_shootdown_ipi`] is an orchestrator
-//! integration request.
+//! `kernel_main` calls [`init`] after SMP start. IDT gates for
+//! [`on_lapic_timer`] and [`on_shootdown_ipi`] are installed by the
+//! integrator.
 
 #![allow(dead_code)]
 
@@ -34,7 +35,7 @@ pub const MAX_THREADS: usize = 32;
 /// Run-queue capacity. Same as [`MAX_THREADS`].
 pub const RUN_QUEUE_CAP: usize = MAX_THREADS;
 
-/// Scheduler lock rank. Outermost Wave 2 spinlock.
+/// Scheduler lock rank. Outermost SMP spinlock.
 pub const LOCK_RANK_SCHEDULER: u8 = 1;
 
 /// Capability-table lock rank. After scheduler, before address space.
@@ -43,14 +44,14 @@ pub const LOCK_RANK_CAPABILITY: u8 = 2;
 /// Address-space lock rank.
 pub const LOCK_RANK_ADDRESS_SPACE: u8 = 3;
 
-/// Frame-allocator lock rank. Innermost Wave 2 spinlock.
+/// Frame-allocator lock rank. Innermost SMP spinlock.
 pub const LOCK_RANK_FRAME_ALLOCATOR: u8 = 4;
 
 /// LAPIC vector the timer hook expects. Matches [`LAPIC_TIMER_VECTOR`].
 pub const TIMER_VECTOR: u8 = LAPIC_TIMER_VECTOR;
 
-/// IPI vector reserved for TLB shootdown. IDT wiring is an orchestrator
-/// integration request; Wave 2 workers must not edit `kernel/src/idt.rs`.
+/// IPI vector reserved for TLB shootdown. IDT wiring is an integrator
+/// request; this worker must not edit `kernel/src/idt.rs`.
 pub const SHOOTDOWN_VECTOR: u8 = 0x41;
 
 /// Opaque thread id. Zero is never handed out.
@@ -221,7 +222,9 @@ static SHOOT_EXPECT: AtomicU32 = AtomicU32::new(0);
 static mut SHOOT_SEEN: [u64; MAX_CPUS] = [0; MAX_CPUS];
 static SHOOT_LOCK: AtomicBool = AtomicBool::new(false);
 static mut CLEAN_LIVE: XsaveArea = XsaveArea::empty();
-static mut CLEAN_TMP: XsaveArea = XsaveArea::empty();
+static mut CLEAN_TEMPLATE: XsaveArea = XsaveArea::empty();
+static CLEAN_READY: AtomicBool = AtomicBool::new(false);
+static mut IDLE_HOOK: Option<fn()> = None;
 
 struct Guard {
     flags: u64,
@@ -278,18 +281,42 @@ impl Drop for ShootGuard {
     }
 }
 
+fn rflags() -> u64 {
+    let flags: u64;
+    unsafe {
+        core::arch::asm!(
+            "pushfq",
+            "pop {flags}",
+            flags = out(reg) flags,
+            options(nomem, preserves_flags),
+        );
+    }
+    flags
+}
+
+fn irq_enable() {
+    unsafe {
+        core::arch::asm!("sti", options(nomem, nostack, preserves_flags));
+    }
+}
+
 fn shoot_guard() -> ShootGuard {
-    let flags = irq_save();
+    let flags = rflags();
+    // Keep IF=1 while spinning so a remote shootdown IPI is delivered.
+    irq_enable();
     while SHOOT_LOCK
         .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
         .is_err()
     {
         core::hint::spin_loop();
     }
+    unsafe {
+        core::arch::asm!("cli", options(nomem, nostack, preserves_flags));
+    }
     ShootGuard { flags }
 }
 
-/// Take the scheduler spinlock. Outermost Wave 2 lock.
+/// Take the scheduler spinlock. Outermost SMP lock.
 ///
 /// Disables local interrupts for the hold. Restores the previous IF on drop.
 pub fn lock() -> impl Drop {
@@ -301,10 +328,11 @@ pub fn is_ready() -> bool {
     unsafe { READY }
 }
 
-/// Install an empty run queue. Safe to call more than once.
+/// Install an empty run queue and the read-only clean XSAVE template.
+/// Safe to call more than once.
 ///
-/// Does not start a timer or spawn a thread. `kernel_main` does not call
-/// this.
+/// Does not start a timer or spawn a thread. `kernel_main` calls this
+/// after `xsave::init` and `mp::start`.
 pub fn init() -> Result<(), &'static str> {
     let _guard = lock_guard();
     unsafe {
@@ -323,12 +351,21 @@ pub fn init() -> Result<(), &'static str> {
             pages: 0,
         };
         SHOOT_SEEN = [0; MAX_CPUS];
+        IDLE_HOOK = None;
         READY = true;
     }
     SHOOT_SEQ.store(0, Ordering::Release);
     SHOOT_ACKS.store(0, Ordering::Release);
     SHOOT_EXPECT.store(0, Ordering::Release);
+    build_clean_template()?;
     Ok(())
+}
+
+/// Idle-CPU callback used by the W2 exit tests. IRQ context: no allocation.
+pub fn set_idle_hook(hook: Option<fn()>) {
+    unsafe {
+        IDLE_HOOK = hook;
+    }
 }
 
 /// Create a thread with `user_cr3`, a kernel stack, and an empty XSAVE
@@ -392,13 +429,29 @@ pub fn create(user_cr3: u64, user_rip: u64, user_rsp: u64) -> Result<ThreadId, &
     Ok(id)
 }
 
-/// Drop a live thread and free its slot. Used by the boot AVX probe.
+/// Drop a live thread that is not running and not reserved.
+///
+/// Rejects the current thread on any CPU and a [`ThreadState::Blocked`]
+/// slot reserved by [`create`]. The boot AVX probe destroys Ready threads.
 pub fn destroy(id: ThreadId) -> Result<(), &'static str> {
     let slot = slot_of(id).ok_or("thread id")?;
     let _guard = lock_guard();
     unsafe {
         if THREADS[slot].state == ThreadState::Empty || THREADS[slot].id != id {
             return Err("thread is not live");
+        }
+        if THREADS[slot].state == ThreadState::Running {
+            return Err("thread is running");
+        }
+        if THREADS[slot].state == ThreadState::Blocked {
+            return Err("thread slot is reserved");
+        }
+        let mut cpu = 0usize;
+        while cpu < MAX_CPUS {
+            if CURRENT[cpu] == id {
+                return Err("thread is current");
+            }
+            cpu += 1;
         }
         dequeue_id_locked(id);
         THREADS[slot] = Thread::empty();
@@ -483,6 +536,11 @@ pub fn on_lapic_timer() {
     // Idle CPUs stay idle. Boot APs halt after bring-up; picking a Ready
     // probe thread here would `enter_user` on the AP with a kernel CR3.
     if current.is_none() {
+        let hook = unsafe { IDLE_HOOK };
+        drop(guard);
+        if let Some(hook) = hook {
+            hook();
+        }
         return;
     }
     if let Some(slot) = slot_of(current) {
@@ -875,18 +933,27 @@ fn release_reserved(slot: usize) {
     }
 }
 
-fn clean_xsave() -> Result<XsaveArea, &'static str> {
+fn build_clean_template() -> Result<(), &'static str> {
     // Keep the 4 KiB images off the 16 KiB kernel stack. Two stack locals
-    // overflow the guard and double-fault.
+    // overflow the guard and double-fault. Built once at init so create()
+    // never scrubs live FPU state on a second CPU (P15R2-2 / DA-PER15-11).
     unsafe {
         xsave::save(&raw mut CLEAN_LIVE)?;
     }
     xsave::scrub_user_state();
     unsafe {
-        xsave::save(&raw mut CLEAN_TMP)?;
+        xsave::save(&raw mut CLEAN_TEMPLATE)?;
         xsave::restore(&raw const CLEAN_LIVE)?;
-        Ok(CLEAN_TMP)
     }
+    CLEAN_READY.store(true, Ordering::Release);
+    Ok(())
+}
+
+fn clean_xsave() -> Result<XsaveArea, &'static str> {
+    if !CLEAN_READY.load(Ordering::Acquire) {
+        return Err("clean xsave template");
+    }
+    Ok(unsafe { CLEAN_TEMPLATE })
 }
 
 fn dequeue_id_locked(id: ThreadId) {
@@ -1031,8 +1098,8 @@ unsafe fn lapic_read(base: u64, offset: u32) -> u32 {
     unsafe { core::ptr::read_volatile((base + u64::from(offset)) as *const u32) }
 }
 
-/// Keep the Wave 2 entry points in the release image. `kernel_main` does
-/// not call them.
+/// Keep the scheduler entry points in the release image. `kernel_main`
+/// calls [`init`]; create/switch stay reachable for the boot AVX probe.
 #[used]
 static KEEP_INIT: fn() -> Result<(), &'static str> = init;
 #[used]
