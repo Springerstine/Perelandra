@@ -17,8 +17,12 @@ mod limine_req;
 mod mp;
 mod paging;
 mod pci;
+mod sched;
 mod syscall;
+mod uaccess;
+mod uaddr;
 mod uart;
+mod utest;
 mod x86;
 mod xsave;
 
