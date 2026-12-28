@@ -13,6 +13,7 @@ use crate::cpu::{
     LAPIC_SVR, LAPIC_TIMER_CURRENT, LAPIC_TIMER_DIVIDE, LAPIC_TIMER_INIT, LAPIC_TIMER_VECTOR,
     MAX_CPUS, STACK_GUARD_BYTES, XCR0_AVX,
 };
+use crate::heap;
 use crate::limine_req;
 
 const PAGE: u64 = 4096;
@@ -43,7 +44,6 @@ const KERNEL_DATA: u16 = 0x10;
 const TSS_SELECTOR: u16 = 0x18;
 const KERNEL_STACK_PAGES: usize = (KERNEL_STACK_BYTES / PAGE) as usize;
 const IST_STACK_PAGES: usize = (IST_STACK_BYTES / PAGE) as usize;
-const PT_POOL_PAGES: usize = 16;
 const TIMER_INIT_COUNT: u32 = 0x0010_0000;
 
 const _: () = assert!(STACK_GUARD_BYTES == PAGE);
@@ -90,9 +90,6 @@ impl IdtEntry {
     }
 }
 
-#[repr(C, align(4096))]
-struct Page([u8; 4096]);
-
 #[repr(C, align(16))]
 struct GdtTable([u64; GDT_ENTRIES]);
 
@@ -126,8 +123,6 @@ static mut STACKS: [StackBlock; MAX_CPUS] = [const {
         mc: IstStackPages([0; 2 * 4096]),
     }
 }; MAX_CPUS];
-static mut PT_POOL: [Page; PT_POOL_PAGES] = [const { Page([0; 4096]) }; PT_POOL_PAGES];
-static mut PT_NEXT: usize = 0;
 static mut HHDM: u64 = 0;
 static mut KERNEL_CR3: u64 = 0;
 #[unsafe(no_mangle)]
@@ -578,40 +573,18 @@ fn unmap_guard(virt: u64) -> Result<(), &'static str> {
 }
 
 fn take_pt_frame() -> Result<u64, &'static str> {
-    unsafe {
-        if PT_NEXT >= PT_POOL_PAGES {
-            return Err("out of smp page-table frames");
-        }
-        let page = &raw mut PT_POOL[PT_NEXT];
-        PT_NEXT += 1;
-        core::ptr::write_bytes(page, 0, 1);
-        phys_of(page as u64)
+    // Page-table walks use the HHDM. Kernel BSS is not mapped there, so the
+    // new tables must come from usable RAM.
+    let virt = heap::alloc().ok_or("out of smp page-table frames")? as u64;
+    let hhdm = unsafe { HHDM };
+    if virt < hhdm {
+        return Err("smp page-table frame");
     }
+    Ok(virt - hhdm)
 }
 
 fn entry(table: u64, index: usize, hhdm: u64) -> *mut u64 {
     (table.wrapping_add(hhdm) as *mut u64).wrapping_add(index)
-}
-
-fn phys_of(virt: u64) -> Result<u64, &'static str> {
-    let hhdm = unsafe { HHDM };
-    let mut table = read_cr3() & ADDR;
-    for shift in [39u8, 30, 21, 12] {
-        let index = ((virt >> shift) & 0x1ff) as usize;
-        let current = unsafe { core::ptr::read_volatile(entry(table, index, hhdm)) };
-        if current & PRESENT == 0 {
-            return Err("unmapped kernel page");
-        }
-        if shift > 12 && current & (1 << 7) != 0 {
-            let mask = (1u64 << shift) - 1;
-            return Ok((current & !mask & ADDR) | (virt & mask));
-        }
-        if shift == 12 {
-            return Ok((current & ADDR) + (virt & (PAGE - 1)));
-        }
-        table = current & ADDR;
-    }
-    Err("unmapped kernel page")
 }
 
 fn enable_apic_msr() -> Result<(), &'static str> {

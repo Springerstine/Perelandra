@@ -97,7 +97,8 @@ pub fn round_trip() -> Result<(), &'static str> {
     Ok(())
 }
 
-fn alloc() -> Option<*mut u32> {
+/// Allocate one zeroed frame. The pointer is the HHDM address of usable RAM.
+pub(crate) fn alloc() -> Option<*mut u32> {
     let pfn = unsafe { take_free()? };
     let phys = (pfn as u64) << 12;
     let virt = phys.wrapping_add(unsafe { HHDM });
