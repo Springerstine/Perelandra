@@ -1,17 +1,24 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! P8-4 FPU/XSAVE context contract.
+//! P8-4 FPU/XSAVE context.
 //!
-//! Tracked for the pre-ring-3 / scheduler slice: OSFXSR, OSXMMEXCPT,
-//! CR0.MP/EM/TS, FCW/MXCSR, the XSAVE area, and #NM/#XM. The BSP already
-//! sets CR4.OSXSAVE and XCR0 bits 0–2 in `avx`. This file freezes the
-//! save/restore types and signatures. It does not execute `xsave`,
-//! `xrstor`, `fninit`, or `ldmxcsr`, and it does not install #NM or #XM.
+//! OSFXSR, OSXMMEXCPT, CR0.MP/EM/TS, FCW/MXCSR, the XSAVE area sized from
+//! CPUID leaf 0xD, save/restore, and #NM/#XM. The BSP already sets
+//! CR4.OSXSAVE and XCR0 bits 0–2 in `avx`. This module programs the rest
+//! of the FPU state, executes `xsave64`/`xrstor64`, and checks a
+//! save/restore round trip.
 //!
 //! Architect §4: eager XSAVE/XRSTOR per user thread on each switch; the
 //! area is sized by CPUID leaf 0xD; the kernel stays SIMD-free.
+//!
+//! `kernel_main` does not call this module. The integrator wires
+//! [`init`] after `avx::init`, and wires [`handle_nm`] / [`handle_xm`]
+//! to IDT vectors 7 and 19.
 
 #![allow(dead_code)]
+
+#[path = "fpu/mod.rs"]
+mod fpu;
 
 /// CR0 bits named by P8-4.
 pub const CR0_MP: u64 = 1 << 1;
@@ -36,67 +43,117 @@ pub const XSAVE_LEGACY_BYTES: usize = 512;
 pub const XSAVE_HEADER_BYTES: usize = 64;
 
 /// One page holds the AVX2 XSAVE image for XCR0 bits 0–2. The live size
-/// still comes from CPUID leaf 0xD when P8-4 lands.
+/// comes from CPUID leaf 0xD.
 pub const XSAVE_AREA_BYTES: usize = 4096;
 
-/// #NM device-not-available. Not installed in this commit.
+/// #NM device-not-available.
 pub const VECTOR_NM: u8 = 7;
 
-/// #XM SIMD floating-point. Not installed in this commit.
+/// #XM SIMD floating-point.
 pub const VECTOR_XM: u8 = 19;
 
-/// 64-byte-aligned XSAVE image. `bytes` is large enough for the frozen
-/// XCR0 mask. P8-4 writes the live CPUID size into `used`.
+/// 64-byte-aligned XSAVE image. `bytes` is first so the image itself is
+/// 64-byte aligned, which `xsave64`/`xrstor64` require. `used` is the live
+/// CPUID leaf 0xD size written by [`save`].
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
 pub struct XsaveArea {
-    pub used: u32,
     pub bytes: [u8; XSAVE_AREA_BYTES],
+    pub used: u32,
 }
+
+const _: () = assert!(core::mem::align_of::<XsaveArea>() >= 64);
+const _: () = assert!(core::mem::offset_of!(XsaveArea, bytes) == 0);
 
 impl XsaveArea {
     pub const fn empty() -> Self {
         Self {
-            used: 0,
             bytes: [0; XSAVE_AREA_BYTES],
+            used: 0,
         }
     }
 }
 
-/// Enable the P8-4 CR0/CR4 bits and the init FCW/MXCSR. Does not touch
-/// those registers in this commit.
+/// Enable the P8-4 CR0/CR4 bits, load init FCW/MXCSR, size the XSAVE area
+/// from CPUID leaf 0xD, and run the save/restore check.
+///
+/// Call after `avx::init` so CR4.OSXSAVE and XCR0 bits 0–2 are already on.
 pub fn init() -> Result<(), &'static str> {
-    Err("p8-4 xsave is not installed")
+    fpu::init()
 }
 
 /// Bytes the live CPU requires for the enabled XCR0 mask.
 pub fn area_bytes() -> Result<usize, &'static str> {
-    Err("p8-4 xsave size is not installed")
+    fpu::area_bytes()
 }
 
 /// Save the current FPU/SIMD state into `area`.
 ///
 /// # Safety
 ///
-/// P8-4 requires `area` to be 64-byte aligned, writable, and at least
-/// [`area_bytes`] long. Wave 0 does not execute `xsave`.
-pub unsafe fn save(_area: *mut XsaveArea) -> Result<(), &'static str> {
-    Err("p8-4 xsave save is not installed")
+/// `area` must be 64-byte aligned, writable, and at least [`area_bytes`]
+/// long. [`init`] must have succeeded on this CPU.
+pub unsafe fn save(area: *mut XsaveArea) -> Result<(), &'static str> {
+    unsafe { fpu::save(area) }
 }
 
 /// Restore FPU/SIMD state from `area`.
 ///
 /// # Safety
 ///
-/// P8-4 requires `area` to be 64-byte aligned, readable, and a prior
-/// [`save`] image for this CPU's XCR0. Wave 0 does not execute `xrstor`.
-pub unsafe fn restore(_area: *const XsaveArea) -> Result<(), &'static str> {
-    Err("p8-4 xsave restore is not installed")
+/// `area` must be 64-byte aligned, readable, and a prior [`save`] image
+/// for this CPU's XCR0. [`init`] must have succeeded on this CPU.
+pub unsafe fn restore(area: *const XsaveArea) -> Result<(), &'static str> {
+    unsafe { fpu::restore(area) }
 }
 
-/// #NM handler signature. Eager save/restore should make this a fault
-/// rather than a lazy-switch path. Not wired to the IDT here.
-pub fn handle_nm() {}
+/// Save/restore round-trip check. [`init`] already runs this once.
+pub fn verify_save_restore() -> Result<(), &'static str> {
+    fpu::verify_save_restore()
+}
 
-/// #XM handler signature. Not wired to the IDT here.
-pub fn handle_xm() {}
+/// #NM handler. Eager save/restore treats this as a fault, not a lazy
+/// switch. The IDT is not updated here.
+pub fn handle_nm() {
+    fpu::handle_nm();
+}
+
+/// #XM handler. Not wired to the IDT here.
+pub fn handle_xm() {
+    fpu::handle_xm();
+}
+
+/// True after [`handle_nm`] has run.
+pub fn nm_seen() -> bool {
+    fpu::nm_seen()
+}
+
+/// True after [`handle_xm`] has run.
+pub fn xm_seen() -> bool {
+    fpu::xm_seen()
+}
+
+/// Count of [`handle_nm`] calls.
+pub fn nm_hits() -> u32 {
+    fpu::nm_hits()
+}
+
+/// Count of [`handle_xm`] calls.
+pub fn xm_hits() -> u32 {
+    fpu::xm_hits()
+}
+
+/// Keep the P8-4 entry points in the release image until `kernel_main`
+/// calls them. Otherwise the linker drops `xsave64`/`xrstor64`.
+#[used]
+static KEEP_INIT: fn() -> Result<(), &'static str> = init;
+#[used]
+static KEEP_SAVE: unsafe fn(*mut XsaveArea) -> Result<(), &'static str> = save;
+#[used]
+static KEEP_RESTORE: unsafe fn(*const XsaveArea) -> Result<(), &'static str> = restore;
+#[used]
+static KEEP_VERIFY: fn() -> Result<(), &'static str> = verify_save_restore;
+#[used]
+static KEEP_NM: fn() = handle_nm;
+#[used]
+static KEEP_XM: fn() = handle_xm;
