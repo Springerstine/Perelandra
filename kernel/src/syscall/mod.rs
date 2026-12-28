@@ -115,6 +115,10 @@ pub struct UserThread {
     pub cap: CapHandle,
 }
 
+const _: () = assert!(core::mem::offset_of!(UserThread, cr3) == 8);
+const _: () = assert!(core::mem::offset_of!(UserThread, user_rsp) == 24);
+const _: () = assert!(core::mem::offset_of!(UserThread, user_rip) == 32);
+
 static mut READY: bool = false;
 static mut GDT: [u64; GDT_ENTRIES] = [0; GDT_ENTRIES];
 static mut SCRATCH: [SyscallScratch; MAX_CPUS] = [const {
@@ -389,26 +393,26 @@ fn copy_user(
 ///
 /// # Safety
 ///
-/// `dst` must be a kernel buffer of `len` bytes. The user range must pass
-/// [`user_range_ok`]. Each touched page must be present and user-accessible.
+/// `dst` must be a kernel buffer of `len` bytes. A fault returns an error
+/// instead of panicking the kernel.
 pub unsafe fn copy_from_user(dst: *mut u8, user_src: u64, len: usize) -> Result<(), &'static str> {
     if dst.is_null() && len != 0 {
         return Err("copy destination missing");
     }
-    copy_user(false, user_src, dst, len, false)
+    unsafe { crate::uaccess::copy_from_user(dst, user_src, len) }.map_err(|_| "user copy fault")
 }
 
 /// Copy `len` bytes to user memory.
 ///
 /// # Safety
 ///
-/// `src` must be a kernel buffer of `len` bytes. The user range must pass
-/// [`user_range_ok`]. Each touched page must be present, user, and writable.
+/// `src` must be a kernel buffer of `len` bytes. A fault returns an error
+/// instead of panicking the kernel.
 pub unsafe fn copy_to_user(user_dst: u64, src: *const u8, len: usize) -> Result<(), &'static str> {
     if src.is_null() && len != 0 {
         return Err("copy source missing");
     }
-    copy_user(true, user_dst, src as *mut u8, len, true)
+    unsafe { crate::uaccess::copy_to_user(user_dst, src, len) }.map_err(|_| "user copy fault")
 }
 
 fn pack_handle(frame: &SyscallFrame) -> Result<CapHandle, u64> {
@@ -437,13 +441,28 @@ pub fn dispatch(frame: &mut SyscallFrame) -> Result<(), &'static str> {
                 }
             }
         }
-        SYS_THREAD_CREATE | SYS_THREAD_EXIT | SYS_FUTEX_WAIT | SYS_FUTEX_WAKE | SYS_SET_TLS
-        | SYS_MMAP | SYS_MUNMAP => ERR_NOSYS,
+        SYS_THREAD_EXIT => {
+            if crate::utest::running() {
+                // syscall_entry swapped onto the kernel GS. Restore GS base 0
+                // before the harness longjmp, which never reaches sysretq.
+                unsafe {
+                    core::arch::asm!("swapgs", options(nomem, nostack, preserves_flags));
+                }
+                crate::utest::on_thread_exit();
+            }
+            ERR_NOSYS
+        }
+        SYS_THREAD_CREATE | SYS_FUTEX_WAIT | SYS_FUTEX_WAKE | SYS_SET_TLS | SYS_MMAP
+        | SYS_MUNMAP => ERR_NOSYS,
         SYS_CLOCK_GETTIME => {
             if frame.rdi != CLOCK_MONOTONIC {
                 ERR_INVAL
             } else {
-                ERR_NOSYS
+                let ts = [0u8; 16];
+                match unsafe { crate::uaccess::copy_to_user(frame.rsi, ts.as_ptr(), 16) } {
+                    Ok(()) => 0,
+                    Err(_) => ERR_FAULT,
+                }
             }
         }
         _ => ERR_NOSYS,
@@ -462,28 +481,6 @@ extern "C" fn syscall_dispatch_entry(frame: *mut SyscallFrame) {
     }
 }
 
-fn scrub_gprs() {
-    unsafe {
-        core::arch::asm!(
-            "xor eax, eax",
-            "xor ebx, ebx",
-            "xor edx, edx",
-            "xor ecx, ecx",
-            "xor esi, esi",
-            "xor edi, edi",
-            "xor ebp, ebp",
-            "xor r8d, r8d",
-            "xor r9d, r9d",
-            "xor r10d, r10d",
-            "xor r12d, r12d",
-            "xor r13d, r13d",
-            "xor r14d, r14d",
-            "xor r15d, r15d",
-            options(nomem, nostack, preserves_flags),
-        );
-    }
-}
-
 /// Enter ring 3 with `sysretq`. Not called from `kernel_main` in this commit.
 pub fn enter_user(thread: &UserThread) -> Result<(), &'static str> {
     if !is_ready() {
@@ -499,16 +496,32 @@ pub fn enter_user(thread: &UserThread) -> Result<(), &'static str> {
     cpu::set_rsp0(index, thread.kernel_stack_top)?;
     set_kernel_rsp(index, thread.kernel_stack_top);
     xsave::scrub_user_state();
-    scrub_gprs();
+    // Load CR3/RSP/RIP from the thread record inside the asm. A separate
+    // GPR scrub can clobber the registers LLVM picked for those operands.
     unsafe {
         core::arch::asm!(
-            "mov cr3, {cr3}",
-            "mov rsp, {rsp}",
+            "xor eax, eax",
+            "xor ebx, ebx",
+            "xor edx, edx",
+            "xor esi, esi",
+            "xor ebp, ebp",
+            "xor r8d, r8d",
+            "xor r9d, r9d",
+            "xor r10d, r10d",
+            "xor r12d, r12d",
+            "xor r13d, r13d",
+            "xor r14d, r14d",
+            "xor r15d, r15d",
+            "mov r11, {rflags}",
+            "mov rcx, [rdi + 32]",
+            "mov rsp, [rdi + 24]",
+            "mov rax, [rdi + 8]",
+            "mov cr3, rax",
+            "xor eax, eax",
+            "xor edi, edi",
             "sysretq",
-            cr3 = in(reg) thread.cr3,
-            rsp = in(reg) thread.user_rsp,
-            in("rcx") thread.user_rip,
-            in("r11") USER_RFLAGS,
+            rflags = const USER_RFLAGS,
+            in("rdi") thread as *const UserThread,
             options(noreturn),
         );
     }

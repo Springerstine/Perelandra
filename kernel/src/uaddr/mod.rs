@@ -321,12 +321,24 @@ impl UserSpace {
             let _ = load_cr3(kernel_cr3);
         }
         let Ok(hhdm) = hhdm() else {
-            *self = Self::empty();
+            self.clear();
             return;
         };
         reclaim_user_half(self.pml4, hhdm);
         reclaim_frame(self.cr3, hhdm);
-        *self = Self::empty();
+        self.clear();
+    }
+
+    /// Zero the handle without assigning `Self::empty()`.
+    ///
+    /// `*self = Self::empty()` drops the live `UserSpace` again. `Drop`
+    /// already holds `AS_LOCK`, so that recursive drop spins forever.
+    fn clear(&mut self) {
+        self.cr3 = 0;
+        self.pml4 = 0;
+        self.kernel_cr3 = 0;
+        self.stack_top = 0;
+        self.stack_guard = 0;
     }
 }
 

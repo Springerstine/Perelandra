@@ -6,6 +6,10 @@
 //! vectors use the stack in effect at the interrupt. Interrupt gates clear
 //! IF, the common stub runs `cli`, and the handler rejects a set IF. The
 //! bring-up check is two software breakpoints that both return.
+//!
+//! A transition from ring 3 `swapgs` onto the kernel GS before the handler
+//! runs, including IST vectors. The matching `swapgs` runs only when `iretq`
+//! returns to ring 3 (R-L7).
 
 #[cfg(feature = "qemu")]
 use core::sync::atomic::AtomicBool;
@@ -172,6 +176,33 @@ pub fn init() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Point the live IDT at the common stubs for the scheduler vectors.
+///
+/// Per-CPU bring-up copies the BSP IDT, then replaces vector `0x40` with a
+/// stub that only EOIs. Call this after `mp::start` so the BSP timer and
+/// shootdown gates reach [`exception_entry`].
+pub fn install_sched_gates() -> Result<(), &'static str> {
+    let mut idtr = [0u8; 10];
+    unsafe {
+        core::arch::asm!(
+            "sidt [{buf}]",
+            buf = in(reg) idtr.as_mut_ptr(),
+            options(preserves_flags),
+        );
+    }
+    let base = u64::from_le_bytes(idtr[2..10].try_into().unwrap());
+    if base == 0 {
+        return Err("idt base");
+    }
+    unsafe {
+        let addrs = core::ptr::read_volatile(&raw const isr_addrs);
+        let idt = base as *mut Entry;
+        (*idt.add(0x40)) = Entry::gate(addrs[0x40], 0);
+        (*idt.add(0x41)) = Entry::gate(addrs[0x41], 0);
+    }
+    Ok(())
+}
+
 /// Overflow the stack `_start` is running on.
 ///
 /// `rsp` must already sit in the 16 KiB kernel stack. The push moves to
@@ -223,7 +254,22 @@ extern "C" fn exception_entry(frame: *mut Saved) {
     }
     // SAFETY: the stub passes the register frame it just built on the
     // interrupt stack. The frame lives until `iretq`.
+    let from_user = unsafe { (*frame)._cs & 3 == 3 };
+    if from_user {
+        swapgs();
+    }
     let vector = unsafe { (*frame).vector };
+    if vector == 0x40 {
+        crate::sched::on_lapic_timer();
+        lapic_eoi();
+        swapgs_back_if_user(frame, from_user);
+        return;
+    }
+    if vector == 0x41 {
+        crate::sched::on_shootdown_ipi();
+        swapgs_back_if_user(frame, from_user);
+        return;
+    }
     // The resume path exists only in the QEMU build. A real PC does not
     // catch a test #DF and return.
     #[cfg(feature = "qemu")]
@@ -237,6 +283,7 @@ extern "C" fn exception_entry(frame: *mut Saved) {
             (*frame).rip = &raw const stack_overflow_df_done as u64;
             (*frame).rsp = safe;
         }
+        swapgs_back_if_user(frame, from_user);
         return;
     }
     if vector == 3 {
@@ -251,7 +298,31 @@ extern "C" fn exception_entry(frame: *mut Saved) {
                 options(nomem, nostack, preserves_flags),
             );
         }
+        swapgs_back_if_user(frame, from_user);
         return;
+    }
+    if vector == 13 || vector == 14 {
+        let fault_addr = if vector == 14 { read_cr2() } else { 0 };
+        let rip = unsafe { (*frame).rip };
+        if let Some(recover) = crate::uaccess::recover_fault(vector as u8, rip, fault_addr) {
+            unsafe {
+                (*frame).rip = recover;
+            }
+            swapgs_back_if_user(frame, from_user);
+            return;
+        }
+        if from_user && crate::utest::running() {
+            let _ = crate::utest::on_user_fault(vector as u8, rip);
+            unsafe {
+                (*frame).rip = crate::utest::resume_rip();
+                (*frame).rsp = crate::utest::resume_rsp();
+                (*frame)._cs = 0x08;
+                (*frame)._ss = 0x10;
+            }
+            // Resume is kernel CS. Restore the pre-entry GS base (0).
+            swapgs();
+            return;
+        }
     }
     // Eager XSAVE keeps CR0.TS clear, so #NM is a fault, not a lazy switch.
     // #XM is the SIMD floating-point exception. Record the hit, then fail.
@@ -265,6 +336,42 @@ extern "C" fn exception_entry(frame: *mut Saved) {
     com1_dec(vector);
     com1_log("\n");
     x86::debug_exit(0x11);
+}
+
+fn swapgs() {
+    unsafe {
+        core::arch::asm!("swapgs", options(nomem, nostack, preserves_flags));
+    }
+}
+
+fn swapgs_back_if_user(_frame: *mut Saved, from_user: bool) {
+    // Kernel GS base stays 0. Scratch lives in KERNEL_GS_BASE and is
+    // visible only after `swapgs`. Always undo the entry swap.
+    if from_user {
+        swapgs();
+    }
+}
+
+fn read_cr2() -> u64 {
+    let value: u64;
+    unsafe {
+        core::arch::asm!(
+            "mov {value}, cr2",
+            value = out(reg) value,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    value
+}
+
+fn lapic_eoi() {
+    let Some(hhdm) = crate::limine_req::hhdm_offset() else {
+        return;
+    };
+    let base = hhdm.wrapping_add(crate::cpu::LAPIC_MMIO_BASE);
+    unsafe {
+        core::ptr::write_volatile((base + 0xb0) as *mut u32, 0);
+    }
 }
 
 fn rflags() -> u64 {

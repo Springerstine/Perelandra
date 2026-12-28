@@ -388,7 +388,9 @@ fn run_ring3() -> Result<(), &'static str> {
 
     write_payload(code_hhdm, &PAYLOAD_BAD_PTR);
     enter_case(&space, user_rsp, Case::BadPtr)?;
-    if read_result() as u64 != ERR_FAULT {
+    // The payload stores `eax`, so the recorded result is the low 32 bits
+    // of `ERR_FAULT` (`0xffff_fffd`), not the sign-extended `u64`.
+    if read_result() != ERR_FAULT as u32 {
         return Err("bad user pointer did not return ERR_FAULT");
     }
     com1_log("perelandra: utest bad ptr fault\n");
