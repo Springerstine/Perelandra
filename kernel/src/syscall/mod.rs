@@ -20,7 +20,6 @@
 
 use crate::cap::{self, CapHandle};
 use crate::cpu::{self, MAX_CPUS};
-use crate::limine_req;
 use crate::xsave;
 
 /// Kernel selectors already loaded by `gdt`.
@@ -58,16 +57,11 @@ const IA32_EFER: u32 = 0xc000_0080;
 const IA32_STAR: u32 = 0xc000_0081;
 const IA32_LSTAR: u32 = 0xc000_0082;
 const IA32_FMASK: u32 = 0xc000_0084;
+const IA32_GS_BASE: u32 = 0xc000_0101;
 const IA32_KERNEL_GS_BASE: u32 = 0xc000_0102;
 const EFER_SCE: u64 = 1;
 /// Clear IF, TF, DF, AC, NT on syscall entry.
 const SFMASK: u64 = 0x0000_4700 | (1 << 18);
-
-const PAGE: u64 = 4096;
-const PRESENT: u64 = 1;
-const WRITE: u64 = 1 << 1;
-const USER: u64 = 1 << 2;
-const ADDR: u64 = 0x000f_ffff_ffff_f000;
 
 const GDT_ENTRIES: usize = 7;
 
@@ -230,14 +224,6 @@ fn wrmsr(msr: u32, value: u64) {
     }
 }
 
-fn read_cr3() -> u64 {
-    let cr3: u64;
-    unsafe {
-        core::arch::asm!("mov {cr3}, cr3", cr3 = out(reg) cr3, options(nomem, nostack, preserves_flags));
-    }
-    cr3
-}
-
 /// Install the capability table. Per-CPU GDT and syscall MSRs land later.
 pub fn init() -> Result<(), &'static str> {
     cap::install();
@@ -279,12 +265,21 @@ pub fn install_cpu(index: usize, kernel_rsp: u64) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn set_kernel_rsp(index: usize, kernel_rsp: u64) {
+/// Point this CPU's syscall scratch at `kernel_rsp`. Called with TSS.rsp0.
+pub fn set_kernel_rsp(index: usize, kernel_rsp: u64) {
     if index < MAX_CPUS {
         unsafe {
             SCRATCH[index].kernel_rsp = kernel_rsp;
         }
     }
+}
+
+/// Kernel `IA32_GS_BASE` is 0. Scratch lives in `IA32_KERNEL_GS_BASE`.
+/// A timer switch from ring 3 into `thread_trampoline` can leave the
+/// kernel scratch in `GS_BASE`; `sysretq` does not `swapgs`.
+fn enforce_kernel_gs(index: usize) {
+    wrmsr(IA32_GS_BASE, 0);
+    wrmsr(IA32_KERNEL_GS_BASE, scratch_ptr(index));
 }
 
 fn install_user_gdt() -> Result<(), &'static str> {
@@ -324,67 +319,6 @@ fn program_syscall_msrs() -> Result<(), &'static str> {
     wrmsr(IA32_EFER, efer | EFER_SCE);
     if rdmsr(IA32_EFER) & EFER_SCE == 0 {
         return Err("efer sce not set");
-    }
-    Ok(())
-}
-
-fn leaf_user(virt: u64, hhdm: u64, write: bool) -> Result<u64, &'static str> {
-    let mut table = read_cr3() & ADDR;
-    for shift in [39u8, 30, 21, 12] {
-        let index = ((virt >> shift) & 0x1ff) as usize;
-        let table_virt = table.checked_add(hhdm).ok_or("hhdm overflow")?;
-        let entry = unsafe { core::ptr::read_volatile((table_virt as *const u64).add(index)) };
-        if entry & PRESENT == 0 {
-            return Err("user page not present");
-        }
-        if entry & USER == 0 {
-            return Err("user page supervisor only");
-        }
-        if write && entry & WRITE == 0 {
-            return Err("user page not writable");
-        }
-        if shift > 12 && entry & (1 << 7) != 0 {
-            return Err("user large page rejected");
-        }
-        if shift == 12 {
-            return Ok((entry & ADDR) | (virt & (PAGE - 1)));
-        }
-        table = entry & ADDR;
-    }
-    Err("user walk failed")
-}
-
-fn copy_user(
-    dst_user: bool,
-    user: u64,
-    kernel: *mut u8,
-    len: usize,
-    write: bool,
-) -> Result<(), &'static str> {
-    if !user_range_ok(user, len as u64) {
-        return Err("user range rejected");
-    }
-    if len == 0 {
-        return Ok(());
-    }
-    let hhdm = limine_req::hhdm_offset().ok_or("no higher-half map")?;
-    let mut done = 0usize;
-    while done < len {
-        let va = user + done as u64;
-        let phys = leaf_user(va, hhdm, write)?;
-        let user_addr = phys.checked_add(hhdm).ok_or("hhdm overflow")?;
-        let page_off = (va & (PAGE - 1)) as usize;
-        let chunk = (PAGE as usize - page_off).min(len - done);
-        unsafe {
-            let user_ptr = user_addr as *mut u8;
-            let kern_ptr = kernel.add(done);
-            if dst_user {
-                core::ptr::copy_nonoverlapping(kern_ptr, user_ptr, chunk);
-            } else {
-                core::ptr::copy_nonoverlapping(user_ptr, kern_ptr, chunk);
-            }
-        }
-        done += chunk;
     }
     Ok(())
 }
@@ -496,10 +430,13 @@ pub fn enter_user(thread: &UserThread) -> Result<(), &'static str> {
     cpu::set_rsp0(index, thread.kernel_stack_top)?;
     set_kernel_rsp(index, thread.kernel_stack_top);
     xsave::scrub_user_state();
-    // Load CR3/RSP/RIP from the thread record inside the asm. A separate
-    // GPR scrub can clobber the registers LLVM picked for those operands.
+    enforce_kernel_gs(index);
+    // `cli` before the user RSP/CR3 pivot. `sysretq` restores IF=1 from
+    // `r11 = 0x202`. Load CR3/RSP/RIP from the thread record inside the
+    // asm so a GPR scrub cannot clobber those operands.
     unsafe {
         core::arch::asm!(
+            "cli",
             "xor eax, eax",
             "xor ebx, ebx",
             "xor edx, edx",

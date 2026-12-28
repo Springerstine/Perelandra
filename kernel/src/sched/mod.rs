@@ -219,6 +219,9 @@ static SHOOT_SEQ: AtomicU64 = AtomicU64::new(0);
 static SHOOT_ACKS: AtomicU32 = AtomicU32::new(0);
 static SHOOT_EXPECT: AtomicU32 = AtomicU32::new(0);
 static mut SHOOT_SEEN: [u64; MAX_CPUS] = [0; MAX_CPUS];
+static SHOOT_LOCK: AtomicBool = AtomicBool::new(false);
+static mut CLEAN_LIVE: XsaveArea = XsaveArea::empty();
+static mut CLEAN_TMP: XsaveArea = XsaveArea::empty();
 
 struct Guard {
     flags: u64,
@@ -262,6 +265,28 @@ fn lock_guard() -> Guard {
         core::hint::spin_loop();
     }
     Guard { flags }
+}
+
+struct ShootGuard {
+    flags: u64,
+}
+
+impl Drop for ShootGuard {
+    fn drop(&mut self) {
+        SHOOT_LOCK.store(false, Ordering::Release);
+        irq_restore(self.flags);
+    }
+}
+
+fn shoot_guard() -> ShootGuard {
+    let flags = irq_save();
+    while SHOOT_LOCK
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+    ShootGuard { flags }
 }
 
 /// Take the scheduler spinlock. Outermost Wave 2 lock.
@@ -315,22 +340,33 @@ pub fn create(user_cr3: u64, user_rip: u64, user_rsp: u64) -> Result<ThreadId, &
     if user_cr3 == 0 || user_cr3 & (PAGE - 1) != 0 {
         return Err("user cr3");
     }
-    // Guard unmap walks the kernel map. Do it before the scheduler lock so
-    // IRQ paths never allocate and never take a later lock from here.
+    // Reserve the slot under LOCK before `prime_stack` so two creates
+    // cannot claim the same empty thread.
     let slot = {
         let _guard = lock_guard();
-        find_empty_slot().ok_or("thread cap")?
+        let slot = find_empty_slot().ok_or("thread cap")?;
+        unsafe {
+            THREADS[slot].state = ThreadState::Blocked;
+            THREADS[slot].id = ThreadId((slot as u64) + 1);
+        }
+        slot
     };
-    unmap_guard(stack_guard(slot))?;
+    if let Err(err) = unmap_guard(stack_guard(slot)) {
+        release_reserved(slot);
+        return Err(err);
+    }
     let top = stack_top(slot);
     let primed = prime_stack(top, thread_trampoline as *const () as u64);
-    let mut xsave = XsaveArea::empty();
-    unsafe {
-        xsave::save(&raw mut xsave)?;
-    }
+    let xsave = match clean_xsave() {
+        Ok(area) => area,
+        Err(err) => {
+            release_reserved(slot);
+            return Err(err);
+        }
+    };
     let id = ThreadId((slot as u64) + 1);
     let _guard = lock_guard();
-    if unsafe { THREADS[slot].state } != ThreadState::Empty {
+    if unsafe { THREADS[slot].state } != ThreadState::Blocked || unsafe { THREADS[slot].id } != id {
         return Err("thread slot raced");
     }
     unsafe {
@@ -354,6 +390,21 @@ pub fn create(user_cr3: u64, user_rip: u64, user_rsp: u64) -> Result<ThreadId, &
     }
     enqueue_locked(id)?;
     Ok(id)
+}
+
+/// Drop a live thread and free its slot. Used by the boot AVX probe.
+pub fn destroy(id: ThreadId) -> Result<(), &'static str> {
+    let slot = slot_of(id).ok_or("thread id")?;
+    let _guard = lock_guard();
+    unsafe {
+        if THREADS[slot].state == ThreadState::Empty || THREADS[slot].id != id {
+            return Err("thread is not live");
+        }
+        dequeue_id_locked(id);
+        THREADS[slot] = Thread::empty();
+        KCTX[slot] = KernelCtx::empty();
+    }
+    Ok(())
 }
 
 /// Push `id` onto the run queue. Caller holds the scheduler lock.
@@ -429,15 +480,18 @@ pub fn on_lapic_timer() {
     let cpu = cpu_index();
     let guard = lock_guard();
     let current = unsafe { CURRENT[cpu] };
-    if !current.is_none() {
-        if let Some(slot) = slot_of(current) {
-            let state = unsafe { THREADS[slot].state };
-            if state == ThreadState::Running {
-                unsafe {
-                    THREADS[slot].state = ThreadState::Ready;
-                }
-                let _ = enqueue_locked(current);
+    // Idle CPUs stay idle. Boot APs halt after bring-up; picking a Ready
+    // probe thread here would `enter_user` on the AP with a kernel CR3.
+    if current.is_none() {
+        return;
+    }
+    if let Some(slot) = slot_of(current) {
+        let state = unsafe { THREADS[slot].state };
+        if state == ThreadState::Running {
+            unsafe {
+                THREADS[slot].state = ThreadState::Ready;
             }
+            let _ = enqueue_locked(current);
         }
     }
     let Some(next) = dequeue_locked() else {
@@ -481,17 +535,18 @@ pub fn ipi_shootdown(req: Shootdown) -> Result<(), &'static str> {
     if req.pages == 0 {
         return Ok(());
     }
+    // Hold one shootdown lock across publish, send, and wait. Do not take
+    // the scheduler lock: unmap holds the address-space lock, and a remote
+    // timer spinning on the scheduler lock with IF clear would miss the IPI.
+    let _shoot = shoot_guard();
     let cpu = cpu_index();
     let expect = remote_ready_count(cpu);
-    {
-        let _guard = lock_guard();
-        unsafe {
-            SHOOT = req;
-        }
-        SHOOT_ACKS.store(0, Ordering::Release);
-        SHOOT_EXPECT.store(expect, Ordering::Release);
-        SHOOT_SEQ.fetch_add(1, Ordering::AcqRel);
+    unsafe {
+        SHOOT = req;
     }
+    SHOOT_ACKS.store(0, Ordering::Release);
+    SHOOT_EXPECT.store(expect, Ordering::Release);
+    SHOOT_SEQ.fetch_add(1, Ordering::AcqRel);
     invalidate(req);
     if expect == 0 {
         return Ok(());
@@ -635,12 +690,18 @@ fn switch_to_locked(cpu: usize, id: ThreadId, guard: Guard) -> Result<(), &'stat
         return Ok(());
     }
 
+    let out_slot = if outgoing.is_none() {
+        None
+    } else {
+        Some(slot_of(outgoing).ok_or("outgoing thread")?)
+    };
+
     if outgoing.is_none() {
         unsafe {
             xsave::save(&raw mut IDLE_XSAVE[cpu])?;
             IDLE_STARTED[cpu] = true;
         }
-    } else if let Some(out_slot) = slot_of(outgoing) {
+    } else if let Some(out_slot) = out_slot {
         save_xsave_locked(out_slot)?;
         unsafe {
             if THREADS[out_slot].state == ThreadState::Running {
@@ -651,6 +712,7 @@ fn switch_to_locked(cpu: usize, id: ThreadId, guard: Guard) -> Result<(), &'stat
 
     let thread = unsafe { THREADS[slot] };
     set_rsp0(cpu, &thread)?;
+    crate::syscall::set_kernel_rsp(cpu, thread.kernel_stack_top);
     load_cr3(thread.user_cr3)?;
     write_fs_base(thread.tls_base);
     restore_xsave_locked(slot)?;
@@ -660,10 +722,8 @@ fn switch_to_locked(cpu: usize, id: ThreadId, guard: Guard) -> Result<(), &'stat
         CURRENT[cpu] = id;
         HELD_FLAGS[cpu] = guard.flags;
         LOCK_HELD[cpu] = true;
-        if !outgoing.is_none() {
-            if let Some(out_slot) = slot_of(outgoing) {
-                KCTX[out_slot].lock_flags = guard.flags;
-            }
+        if let Some(out_slot) = out_slot {
+            KCTX[out_slot].lock_flags = guard.flags;
         }
     }
     core::mem::forget(guard);
@@ -673,11 +733,10 @@ fn switch_to_locked(cpu: usize, id: ThreadId, guard: Guard) -> Result<(), &'stat
         finish_switch();
         return Err("thread stack");
     }
-    let out_rsp = if outgoing.is_none() {
-        unsafe { &raw mut IDLE_RSP[cpu] }
-    } else {
-        let out_slot = slot_of(outgoing).ok_or("outgoing thread")?;
+    let out_rsp = if let Some(out_slot) = out_slot {
         unsafe { &raw mut KCTX[out_slot].rsp }
+    } else {
+        unsafe { &raw mut IDLE_RSP[cpu] }
     };
     unsafe {
         switch_stacks(out_rsp, incoming);
@@ -791,14 +850,66 @@ fn load_cr3(cr3: u64) -> Result<(), &'static str> {
 }
 
 fn write_fs_base(base: u64) {
+    let value = if base <= crate::syscall::USER_VA_MAX {
+        base
+    } else {
+        0
+    };
     unsafe {
         core::arch::asm!(
             "wrmsr",
             in("ecx") IA32_FS_BASE,
-            in("eax") base as u32,
-            in("edx") (base >> 32) as u32,
+            in("eax") value as u32,
+            in("edx") (value >> 32) as u32,
             options(nomem, nostack, preserves_flags),
         );
+    }
+}
+
+fn release_reserved(slot: usize) {
+    let _guard = lock_guard();
+    unsafe {
+        if THREADS[slot].state == ThreadState::Blocked {
+            THREADS[slot] = Thread::empty();
+        }
+    }
+}
+
+fn clean_xsave() -> Result<XsaveArea, &'static str> {
+    // Keep the 4 KiB images off the 16 KiB kernel stack. Two stack locals
+    // overflow the guard and double-fault.
+    unsafe {
+        xsave::save(&raw mut CLEAN_LIVE)?;
+    }
+    xsave::scrub_user_state();
+    unsafe {
+        xsave::save(&raw mut CLEAN_TMP)?;
+        xsave::restore(&raw const CLEAN_LIVE)?;
+        Ok(CLEAN_TMP)
+    }
+}
+
+fn dequeue_id_locked(id: ThreadId) {
+    unsafe {
+        let mut kept = 0usize;
+        let mut i = 0usize;
+        while i < QUEUE.len {
+            let idx = (QUEUE.head + i) % RUN_QUEUE_CAP;
+            let queued = QUEUE.ids[idx];
+            if queued != id {
+                let dst = (QUEUE.head + kept) % RUN_QUEUE_CAP;
+                QUEUE.ids[dst] = queued;
+                kept += 1;
+            }
+            i += 1;
+        }
+        let mut clear = kept;
+        while clear < QUEUE.len {
+            let idx = (QUEUE.head + clear) % RUN_QUEUE_CAP;
+            QUEUE.ids[idx] = ThreadId::NONE;
+            clear += 1;
+        }
+        QUEUE.len = kept;
     }
 }
 

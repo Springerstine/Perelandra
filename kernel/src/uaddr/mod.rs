@@ -81,24 +81,51 @@ static RECYCLE_HEAD: AtomicU64 = AtomicU64::new(0);
 static AS_LOCK: AtomicBool = AtomicBool::new(false);
 static FRAME_LOCK: AtomicBool = AtomicBool::new(false);
 
+const RFLAGS_IF: u64 = 1 << 9;
+
 struct SpinGuard<'a> {
     lock: &'a AtomicBool,
+    flags: u64,
 }
 
 impl Drop for SpinGuard<'_> {
     fn drop(&mut self) {
         self.lock.store(false, Ordering::Release);
+        irq_restore(self.flags);
+    }
+}
+
+fn irq_save() -> u64 {
+    let flags: u64;
+    unsafe {
+        core::arch::asm!(
+            "pushfq",
+            "pop {flags}",
+            "cli",
+            flags = out(reg) flags,
+            options(nomem, preserves_flags),
+        );
+    }
+    flags
+}
+
+fn irq_restore(flags: u64) {
+    if flags & RFLAGS_IF != 0 {
+        unsafe {
+            core::arch::asm!("sti", options(nomem, nostack, preserves_flags));
+        }
     }
 }
 
 fn spin_lock(lock: &AtomicBool) -> SpinGuard<'_> {
+    let flags = irq_save();
     while lock
         .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
         .is_err()
     {
         core::hint::spin_loop();
     }
-    SpinGuard { lock }
+    SpinGuard { lock, flags }
 }
 
 fn lock_address_space() -> SpinGuard<'static> {
@@ -145,15 +172,15 @@ impl UserProt {
 #[repr(C)]
 pub struct UserSpace {
     /// Physical address loaded into CR3. Zero until [`UserSpace::create`].
-    pub cr3: u64,
+    cr3: u64,
     /// HHDM virtual address of the process PML4. Zero until create.
-    pub pml4: u64,
+    pml4: u64,
     /// Kernel CR3 whose upper-half PML4 entries were cloned.
-    pub kernel_cr3: u64,
+    kernel_cr3: u64,
     /// Top of the guarded user stack. Zero until [`UserSpace::map_stack`].
-    pub stack_top: u64,
+    stack_top: u64,
     /// Unmapped guard page immediately below the user stack.
-    pub stack_guard: u64,
+    stack_guard: u64,
 }
 
 impl UserSpace {
@@ -218,6 +245,7 @@ impl UserSpace {
         }
         write_entry(leaf, hhdm, 0);
         invlpg(virt);
+        shootdown_page(self.cr3, virt)?;
         reclaim_frame(entry & ADDR, hhdm);
         Ok(())
     }
@@ -255,6 +283,11 @@ impl UserSpace {
     /// True when this space has a live CR3.
     pub fn is_live(&self) -> bool {
         self.cr3 != 0
+    }
+
+    /// Physical CR3 for this space. Zero until [`UserSpace::create`].
+    pub fn cr3(&self) -> u64 {
+        self.cr3
     }
 
     fn map_page_locked(
@@ -304,6 +337,7 @@ impl UserSpace {
                 if entry & PRESENT != 0 {
                     write_entry(leaf, hhdm, 0);
                     invlpg(page);
+                    let _ = shootdown_page(self.cr3, page);
                     reclaim_frame(entry & ADDR, hhdm);
                 }
             }
@@ -324,7 +358,7 @@ impl UserSpace {
             self.clear();
             return;
         };
-        reclaim_user_half(self.pml4, hhdm);
+        reclaim_user_half(self.pml4, hhdm, self.cr3);
         reclaim_frame(self.cr3, hhdm);
         self.clear();
     }
@@ -459,54 +493,65 @@ fn push_recycled(phys: u64, hhdm: u64) {
     RECYCLE_HEAD.store(phys, Ordering::Relaxed);
 }
 
-fn reclaim_user_half(pml4: u64, hhdm: u64) {
+fn shootdown_page(cr3: u64, virt: u64) -> Result<(), &'static str> {
+    crate::sched::ipi_shootdown(crate::sched::Shootdown {
+        cr3,
+        virt,
+        pages: 1,
+    })
+}
+
+fn reclaim_user_half(pml4: u64, hhdm: u64, cr3: u64) {
     let mut i4 = 0;
     while i4 < PML4_USER_END {
         let e4 = read_table(pml4, i4);
         write_table(pml4, i4, 0);
         if e4 & PRESENT != 0 && e4 & PS == 0 {
             let pdpt = (e4 & ADDR).wrapping_add(hhdm);
-            reclaim_pdpt(pdpt, hhdm);
+            reclaim_pdpt(pdpt, hhdm, cr3, (i4 as u64) << 39);
             reclaim_frame(e4 & ADDR, hhdm);
         }
         i4 += 1;
     }
 }
 
-fn reclaim_pdpt(pdpt: u64, hhdm: u64) {
+fn reclaim_pdpt(pdpt: u64, hhdm: u64, cr3: u64, base: u64) {
     let mut i3 = 0;
     while i3 < 512 {
         let e3 = read_table(pdpt, i3);
         write_table(pdpt, i3, 0);
         if e3 & PRESENT != 0 && e3 & PS == 0 {
             let pd = (e3 & ADDR).wrapping_add(hhdm);
-            reclaim_pd(pd, hhdm);
+            reclaim_pd(pd, hhdm, cr3, base | ((i3 as u64) << 30));
             reclaim_frame(e3 & ADDR, hhdm);
         }
         i3 += 1;
     }
 }
 
-fn reclaim_pd(pd: u64, hhdm: u64) {
+fn reclaim_pd(pd: u64, hhdm: u64, cr3: u64, base: u64) {
     let mut i2 = 0;
     while i2 < 512 {
         let e2 = read_table(pd, i2);
         write_table(pd, i2, 0);
         if e2 & PRESENT != 0 && e2 & PS == 0 {
             let pt = (e2 & ADDR).wrapping_add(hhdm);
-            reclaim_pt(pt, hhdm);
+            reclaim_pt(pt, hhdm, cr3, base | ((i2 as u64) << 21));
             reclaim_frame(e2 & ADDR, hhdm);
         }
         i2 += 1;
     }
 }
 
-fn reclaim_pt(pt: u64, hhdm: u64) {
+fn reclaim_pt(pt: u64, hhdm: u64, cr3: u64, base: u64) {
     let mut i1 = 0;
     while i1 < 512 {
         let e1 = read_table(pt, i1);
         write_table(pt, i1, 0);
         if e1 & PRESENT != 0 {
+            let virt = base | ((i1 as u64) << 12);
+            invlpg(virt);
+            let _ = shootdown_page(cr3, virt);
             reclaim_frame(e1 & ADDR, hhdm);
         }
         i1 += 1;

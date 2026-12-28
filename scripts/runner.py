@@ -9,7 +9,9 @@ status, including a timeout, is an error and is not a pass.
 
 from __future__ import annotations
 
+import os
 import sys
+import tempfile
 
 ENDED = 33
 FAIL = 35
@@ -58,7 +60,49 @@ def self_test() -> int:
     if failed:
         return 1
     print("ok: runner map")
-    return 0
+    return check_log_self_test()
+
+
+def check_log_self_test() -> int:
+    failed = False
+    with tempfile.TemporaryDirectory() as tmp:
+        sky = os.path.join(tmp, "skylake.log")
+        qemu = os.path.join(tmp, "qemu64.log")
+        missing = os.path.join(tmp, "missing.log")
+        with open(sky, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(SKYLAKE_MARKERS) + "\n")
+        with open(qemu, "w", encoding="utf-8") as fh:
+            fh.write(QEMU64_MARKERS[0] + "\n")
+        with open(missing, "w", encoding="utf-8") as fh:
+            fh.write("perelandra: hello from COM1\n")
+        quiet = open(os.devnull, "w", encoding="utf-8")
+        stdout = sys.stdout
+        stderr = sys.stderr
+        try:
+            sys.stdout = quiet
+            sys.stderr = quiet
+            checks = (
+                (check_log(sky, "Skylake-Client") == 0, "check-log skylake markers"),
+                (check_log(qemu, "qemu64") == 0, "check-log qemu64 markers"),
+                (check_log(missing, "Skylake-Client") == 1, "check-log missing skylake"),
+                (check_log(missing, "qemu64") == 1, "check-log missing qemu64"),
+                (check_log(sky, "SandyBridge") == 2, "check-log bad cpu"),
+                (
+                    check_log(os.path.join(tmp, "absent.log"), "qemu64") == 2,
+                    "check-log missing file",
+                ),
+            )
+        finally:
+            sys.stdout = stdout
+            sys.stderr = stderr
+            quiet.close()
+        for ok, label in checks:
+            if ok:
+                print(f"ok: {label}")
+            else:
+                print(f"not ok: {label}", file=sys.stderr)
+                failed = True
+    return 1 if failed else 0
 
 
 def check_log(path: str, cpu: str) -> int:

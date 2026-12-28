@@ -302,6 +302,12 @@ if [[ -n "$avx_refuse" ]]; then
         echo "COM1 log has no expected AVX2 refusal" >&2
         exit 1
     fi
+    if [[ "$cpu_case" == "qemu64" ]]; then
+        if ! python3 "$root/scripts/runner.py" check-log "$log" qemu64; then
+            echo "COM1 log failed runner.py check-log" >&2
+            exit 1
+        fi
+    fi
     echo "ok: AVX2 refused (${cpu_case}), runner fail"
     exit 0
 fi
@@ -365,6 +371,14 @@ if ! grep -F "perelandra: COM2 ready" "$com2_log" >/dev/null; then
 fi
 if [[ "$runner_class" != "ended" ]]; then
     echo "runner: guest failed (${qemu_status} ${runner_class})" >&2
+    exit 1
+fi
+check_cpu="${cpu_case:-Skylake-Client}"
+if [[ "$check_cpu" == "SandyBridge" ]]; then
+    check_cpu="Skylake-Client"
+fi
+if ! python3 "$root/scripts/runner.py" check-log "$log" "$check_cpu"; then
+    echo "COM1 log failed runner.py check-log" >&2
     exit 1
 fi
 echo "ok: COM1 checks passed, runner ended (QEMU 33, grader decided)"

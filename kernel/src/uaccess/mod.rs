@@ -86,6 +86,7 @@ uaccess_copy_bytes:
     test rdx, rdx
     jz .Luaccess_copy_ok
     mov rcx, rdx
+    cld
 uaccess_copy_start:
     rep movsb
 uaccess_copy_end:
@@ -266,6 +267,30 @@ pub fn last_fault_addr() -> u64 {
     slot(this_cpu()).map(|s| s.fault_addr).unwrap_or(0)
 }
 
+const RFLAGS_IF: u64 = 1 << 9;
+
+fn irq_save() -> u64 {
+    let flags: u64;
+    unsafe {
+        core::arch::asm!(
+            "pushfq",
+            "pop {flags}",
+            "cli",
+            flags = out(reg) flags,
+            options(nomem, preserves_flags),
+        );
+    }
+    flags
+}
+
+fn irq_restore(flags: u64) {
+    if flags & RFLAGS_IF != 0 {
+        unsafe {
+            core::arch::asm!("sti", options(nomem, nostack, preserves_flags));
+        }
+    }
+}
+
 fn copy_user(dst: *mut u8, src: *const u8, user: u64, len: usize) -> Result<(), u64> {
     if !syscall::user_range_ok(user, len as u64) {
         return Err(ERR_FAULT);
@@ -282,7 +307,9 @@ fn copy_user(dst: *mut u8, src: *const u8, user: u64, len: usize) -> Result<(), 
         }
     }
     let cpu = this_cpu();
+    let flags = irq_save();
     if arm(cpu, copy_start_rip(), copy_end_rip(), copy_recover_rip()).is_err() {
+        irq_restore(flags);
         return Err(ERR_FAULT);
     }
     stac();
@@ -291,6 +318,7 @@ fn copy_user(dst: *mut u8, src: *const u8, user: u64, len: usize) -> Result<(), 
     compiler_fence(Ordering::SeqCst);
     clac();
     let _ = disarm(cpu);
+    irq_restore(flags);
     if status == 0 {
         Ok(())
     } else {

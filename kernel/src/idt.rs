@@ -176,12 +176,26 @@ pub fn init() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Point the live IDT at the common stubs for the scheduler vectors.
+/// Point every live CPU IDT at the common stubs for the scheduler vectors.
 ///
 /// Per-CPU bring-up copies the BSP IDT, then replaces vector `0x40` with a
-/// stub that only EOIs. Call this after `mp::start` so the BSP timer and
-/// shootdown gates reach [`exception_entry`].
+/// stub that only EOIs. Call this after `mp::start` so the BSP and AP timer
+/// and shootdown gates reach [`exception_entry`].
 pub fn install_sched_gates() -> Result<(), &'static str> {
+    let addrs = unsafe { core::ptr::read_volatile(&raw const isr_addrs) };
+    let mut patched = 0usize;
+    let mut index = 0usize;
+    while index < crate::cpu::MAX_CPUS {
+        if let Some(cpu) = crate::cpu::get(index) {
+            if cpu.idt != 0 {
+                unsafe {
+                    patch_sched_gates(cpu.idt as *mut Entry, &addrs);
+                }
+                patched += 1;
+            }
+        }
+        index += 1;
+    }
     let mut idtr = [0u8; 10];
     unsafe {
         core::arch::asm!(
@@ -195,12 +209,19 @@ pub fn install_sched_gates() -> Result<(), &'static str> {
         return Err("idt base");
     }
     unsafe {
-        let addrs = core::ptr::read_volatile(&raw const isr_addrs);
-        let idt = base as *mut Entry;
+        patch_sched_gates(base as *mut Entry, &addrs);
+    }
+    if patched == 0 {
+        return Err("no cpu idt");
+    }
+    Ok(())
+}
+
+unsafe fn patch_sched_gates(idt: *mut Entry, addrs: &[u64; IDT_LEN]) {
+    unsafe {
         (*idt.add(0x40)) = Entry::gate(addrs[0x40], 0);
         (*idt.add(0x41)) = Entry::gate(addrs[0x41], 0);
     }
-    Ok(())
 }
 
 /// Overflow the stack `_start` is running on.
@@ -252,6 +273,7 @@ extern "C" fn exception_entry(frame: *mut Saved) {
         com1_log("perelandra: if set\n");
         x86::debug_exit(0x11);
     }
+    clac_if_smap();
     // SAFETY: the stub passes the register frame it just built on the
     // interrupt stack. The frame lives until `iretq`.
     let from_user = unsafe { (*frame)._cs & 3 == 3 };
@@ -260,8 +282,10 @@ extern "C" fn exception_entry(frame: *mut Saved) {
     }
     let vector = unsafe { (*frame).vector };
     if vector == 0x40 {
-        crate::sched::on_lapic_timer();
+        // EOI before a possible switch so the incoming thread never inherits
+        // a pending LAPIC timer, including `thread_trampoline` -> `sysretq`.
         lapic_eoi();
+        crate::sched::on_lapic_timer();
         swapgs_back_if_user(frame, from_user);
         return;
     }
@@ -304,20 +328,29 @@ extern "C" fn exception_entry(frame: *mut Saved) {
     if vector == 13 || vector == 14 {
         let fault_addr = if vector == 14 { read_cr2() } else { 0 };
         let rip = unsafe { (*frame).rip };
-        if let Some(recover) = crate::uaccess::recover_fault(vector as u8, rip, fault_addr) {
-            unsafe {
-                (*frame).rip = recover;
+        if !from_user {
+            if let Some(recover) = crate::uaccess::recover_fault(vector as u8, rip, fault_addr) {
+                unsafe {
+                    (*frame).rip = recover;
+                }
+                swapgs_back_if_user(frame, from_user);
+                return;
             }
-            swapgs_back_if_user(frame, from_user);
-            return;
         }
         if from_user && crate::utest::running() {
+            let resume_rsp = crate::utest::resume_rsp();
+            if resume_rsp == 0 {
+                com1_log("perelandra: utest resume rsp 0\n");
+                x86::debug_exit(0x11);
+            }
             let _ = crate::utest::on_user_fault(vector as u8, rip);
             unsafe {
                 (*frame).rip = crate::utest::resume_rip();
-                (*frame).rsp = crate::utest::resume_rsp();
+                (*frame).rsp = resume_rsp;
                 (*frame)._cs = 0x08;
                 (*frame)._ss = 0x10;
+                // Kernel resume: reserved bit 1 only. Clear IF, TF, DF, AC, NT.
+                (*frame)._rflags = 0x2;
             }
             // Resume is kernel CS. Restore the pre-entry GS base (0).
             swapgs();
@@ -371,6 +404,22 @@ fn lapic_eoi() {
     let base = hhdm.wrapping_add(crate::cpu::LAPIC_MMIO_BASE);
     unsafe {
         core::ptr::write_volatile((base + 0xb0) as *mut u32, 0);
+    }
+}
+
+fn clac_if_smap() {
+    let cr4: u64;
+    unsafe {
+        core::arch::asm!(
+            "mov {cr4}, cr4",
+            cr4 = out(reg) cr4,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    if cr4 & (1 << 21) != 0 {
+        unsafe {
+            core::arch::asm!("clac", options(nomem, nostack, preserves_flags));
+        }
     }
 }
 

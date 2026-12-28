@@ -98,6 +98,8 @@ const DATA_INDEX: usize = 0;
 const DATA_GENERATION: usize = 4;
 const DATA_RIGHTS: usize = 8;
 const DATA_RESULT: usize = 12;
+/// Non-zero so a skipped store cannot look like `SYS_CAP_INVOKE` success.
+const DATA_SENTINEL: u32 = 0xa5a5_5a5a;
 const PAGE: usize = 4096;
 const KERNEL_STACK_BYTES: usize = 16 * 1024;
 
@@ -151,6 +153,10 @@ static mut JMP: HarnessJmp = HarnessJmp {
 static mut KSTACK: KernelStack = KernelStack([0; KERNEL_STACK_BYTES]);
 static mut DATA_HHDM: u64 = 0;
 static mut KERNEL_CR3: u64 = 0;
+static mut TEST_CAP: CapHandle = CapHandle {
+    index: 0,
+    generation: 0,
+};
 
 core::arch::global_asm!(
     r#"
@@ -306,6 +312,29 @@ fn write_handle(handle: CapHandle) {
         (data.add(DATA_INDEX) as *mut u32).write(handle.index);
         (data.add(DATA_GENERATION) as *mut u32).write(handle.generation);
         (data.add(DATA_RIGHTS) as *mut u32).write(RIGHT_READ);
+        (data.add(DATA_RESULT) as *mut u32).write(DATA_SENTINEL);
+    }
+}
+
+fn fill_result_sentinel() {
+    unsafe {
+        (DATA_HHDM as *mut u8)
+            .add(DATA_RESULT)
+            .cast::<u32>()
+            .write(DATA_SENTINEL);
+    }
+}
+
+fn drop_test_cap() {
+    let handle = unsafe { TEST_CAP };
+    if handle.generation != 0 {
+        let _ = cap::revoke_installed(handle);
+        unsafe {
+            TEST_CAP = CapHandle {
+                index: 0,
+                generation: 0,
+            };
+        }
     }
 }
 
@@ -321,7 +350,7 @@ fn enter_case(space: &UserSpace, user_rsp: u64, case: Case) -> Result<(), &'stat
     }
     let thread = UserThread {
         tid: 1,
-        cr3: space.cr3,
+        cr3: space.cr3(),
         kernel_stack_top: kernel_stack_top(),
         user_rsp,
         user_rip: TEST_USER_RIP,
@@ -368,12 +397,22 @@ fn run_ring3() -> Result<(), &'static str> {
 
     let handle = cap::insert_installed(CapKind::Memory, RIGHT_READ, TEST_USER_DATA)
         .map_err(|_| "utest cap insert failed")?;
+    unsafe {
+        TEST_CAP = handle;
+    }
     write_handle(handle);
 
     write_payload(code_hhdm, &PAYLOAD_OK);
+    fill_result_sentinel();
     enter_case(&space, user_rsp, Case::Ok)?;
+    if read_result() == DATA_SENTINEL {
+        return Err("SYS_CAP_INVOKE left the result sentinel");
+    }
     if read_result() as u64 != 0 {
         return Err("SYS_CAP_INVOKE did not return 0");
+    }
+    if unsafe { USER_FAULT } != 0 {
+        return Err("SYS_CAP_INVOKE raised a user fault");
     }
     com1_log("perelandra: utest cap invoke ok\n");
 
@@ -387,11 +426,18 @@ fn run_ring3() -> Result<(), &'static str> {
     com1_log("\n");
 
     write_payload(code_hhdm, &PAYLOAD_BAD_PTR);
+    fill_result_sentinel();
     enter_case(&space, user_rsp, Case::BadPtr)?;
     // The payload stores `eax`, so the recorded result is the low 32 bits
     // of `ERR_FAULT` (`0xffff_fffd`), not the sign-extended `u64`.
+    if read_result() == DATA_SENTINEL {
+        return Err("bad user pointer left the result sentinel");
+    }
     if read_result() != ERR_FAULT as u32 {
         return Err("bad user pointer did not return ERR_FAULT");
+    }
+    if unsafe { USER_FAULT } != 0 {
+        return Err("bad user pointer raised a user fault");
     }
     com1_log("perelandra: utest bad ptr fault\n");
     Ok(())
@@ -406,10 +452,12 @@ pub fn run() -> Result<(), &'static str> {
     }
     match run_ring3() {
         Ok(()) => {
+            drop_test_cap();
             record(TestResult::Pass);
             Ok(())
         }
         Err(err) => {
+            drop_test_cap();
             record(TestResult::Fail);
             unsafe {
                 RUNNING = false;
