@@ -93,7 +93,8 @@ extern "C" fn kernel_main() -> ! {
         x86::debug_exit(EXIT_FAIL);
     }
 
-    // Install the capability table, user GDT slots, and syscall MSRs.
+    // Install the capability table and the early user GDT slots.
+    // Each CPU later reloads a 7-entry GDT and programs syscall MSRs.
     // Ring 3 stays closed until a user address space exists.
     if let Err(err) = syscall::init() {
         uart::com1_log("perelandra: syscall ");

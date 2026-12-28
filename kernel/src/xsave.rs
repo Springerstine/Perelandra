@@ -11,9 +11,8 @@
 //! Architect §4: eager XSAVE/XRSTOR per user thread on each switch; the
 //! area is sized by CPUID leaf 0xD; the kernel stays SIMD-free.
 //!
-//! `kernel_main` does not call this module. The integrator wires
-//! [`init`] after `avx::init`, and wires [`handle_nm`] / [`handle_xm`]
-//! to IDT vectors 7 and 19.
+//! `kernel_main` calls [`init`] after `avx::init`. IDT vectors 7 and 19
+//! call [`handle_nm`] and [`handle_xm`].
 
 #![allow(dead_code)]
 
@@ -82,6 +81,16 @@ pub fn init() -> Result<(), &'static str> {
     fpu::init()
 }
 
+/// Shared per-CPU FPU/XSAVE init. APs call this after XCR0 is on.
+pub fn init_cpu() -> Result<(), &'static str> {
+    fpu::init_cpu()
+}
+
+/// Zero the SIMD domain before a ring-3 switch.
+pub fn scrub_user_state() {
+    fpu::scrub_domain();
+}
+
 /// Bytes the live CPU requires for the enabled XCR0 mask.
 pub fn area_bytes() -> Result<usize, &'static str> {
     fpu::area_bytes()
@@ -113,12 +122,12 @@ pub fn verify_save_restore() -> Result<(), &'static str> {
 }
 
 /// #NM handler. Eager save/restore treats this as a fault, not a lazy
-/// switch. The IDT is not updated here.
+/// switch. IDT vector 7 calls this, then faults.
 pub fn handle_nm() {
     fpu::handle_nm();
 }
 
-/// #XM handler. Not wired to the IDT here.
+/// #XM handler. IDT vector 19 calls this, then faults.
 pub fn handle_xm() {
     fpu::handle_xm();
 }
@@ -143,8 +152,8 @@ pub fn xm_hits() -> u32 {
     fpu::xm_hits()
 }
 
-/// Keep the P8-4 entry points in the release image until `kernel_main`
-/// calls them. Otherwise the linker drops `xsave64`/`xrstor64`.
+/// Keep the P8-4 entry points in the release image. `kernel_main` calls
+/// [`init`]; save/restore stay reachable for the later thread switch.
 #[used]
 static KEEP_INIT: fn() -> Result<(), &'static str> = init;
 #[used]

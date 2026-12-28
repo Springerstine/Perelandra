@@ -69,8 +69,8 @@ pub struct PerCpu {
     pub ist_df_top: u64,
     pub ist_nmi_top: u64,
     pub ist_mc_top: u64,
-    /// GS base for this CPU's `PerCpu` pointer. `swapgs` is a ring-3 rule
-    /// (R-L7) and is not installed by this contract.
+    /// Per-CPU syscall scratch loaded into `IA32_KERNEL_GS_BASE`. Kernel
+    /// `IA32_GS_BASE` stays 0 so `swapgs` does not leak a kernel pointer.
     pub gs_base: u64,
     pub xcr0: u64,
     pub lapic_timer_ready: bool,
@@ -163,14 +163,13 @@ pub fn prepare(cpus: &[MpCpu]) -> Result<(), &'static str> {
             ist_df_top: tables.ist_df_top,
             ist_nmi_top: tables.ist_nmi_top,
             ist_mc_top: tables.ist_mc_top,
-            gs_base: 0,
+            gs_base: crate::syscall::scratch_ptr(index),
             xcr0: 0,
             lapic_timer_ready: false,
         };
         unsafe {
             SLOTS[index] = slot;
             SLOT_LIVE[index] = true;
-            SLOTS[index].gs_base = (&raw const SLOTS[index]) as u64;
         }
     }
     unsafe {
@@ -188,9 +187,30 @@ pub fn bring_up_bsp(index: usize) -> Result<PerCpu, &'static str> {
     set_cr3(index, smp::kernel_cr3())?;
     load_tables(index)?;
     enable_xcr0(index)?;
+    crate::xsave::init_cpu()?;
+    let slot = *slot_ref(index)?;
+    crate::syscall::install_cpu(index, slot.kernel_stack_top)?;
     arm_lapic_timer(index)?;
     mark_ready(index);
     get(index).ok_or("bsp slot")
+}
+
+/// Index of the CPU that is running, from its LAPIC id.
+pub fn this_index() -> Option<usize> {
+    let id = smp::this_lapic_id();
+    for index in 0..MAX_CPUS {
+        if let Some(slot) = get(index) {
+            if slot.lapic_id == id {
+                return Some(index);
+            }
+        }
+    }
+    None
+}
+
+/// Write this CPU's TSS RSP0.
+pub fn set_rsp0(index: usize, rsp0: u64) -> Result<(), &'static str> {
+    smp::set_rsp0(index, rsp0)
 }
 
 /// Record the live kernel CR3 for `index`. Does not write CR3.

@@ -16,6 +16,9 @@ pub const LEGACY_MXCSR_OFF: usize = 24;
 pub const LEGACY_FCW_OFF: usize = 0;
 /// XSTATE_BV sits at the start of the XSAVE header.
 pub const HEADER_XSTATE_BV_OFF: usize = XSAVE_LEGACY_BYTES;
+/// Reserved header bytes after XCOMP_BV. Standard format requires zeros.
+const HEADER_RESERVED_OFF: usize = XSAVE_LEGACY_BYTES + 16;
+const HEADER_RESERVED_BYTES: usize = XSAVE_HEADER_BYTES - 16;
 
 pub fn aligned(ptr: *const u8) -> bool {
     (ptr as u64) & 63 == 0
@@ -83,11 +86,28 @@ pub fn images_equal(a: *const u8, b: *const u8, used: usize) -> bool {
 }
 
 pub fn header_looks_standard(image: *const u8) -> bool {
+    header_ok_for_restore(image) && {
+        let xstate_bv = read_u64(image, HEADER_XSTATE_BV_OFF);
+        xstate_bv & XSAVE_MASK == XSAVE_MASK
+    }
+}
+
+/// Reject a compacted or out-of-mask header, and any non-zero reserved byte.
+pub fn header_ok_for_restore(image: *const u8) -> bool {
     let xstate_bv = read_u64(image, HEADER_XSTATE_BV_OFF);
     let xcomp_bv = read_u64(image, HEADER_XSTATE_BV_OFF + 8);
-    // Standard format: XCOMP_BV is zero. Enabled bits 0–2 should be present
-    // after a full save of the live state.
-    xcomp_bv == 0 && xstate_bv & XSAVE_MASK == XSAVE_MASK
+    if xcomp_bv != 0 || xstate_bv & !XSAVE_MASK != 0 {
+        return false;
+    }
+    let mut i = 0;
+    while i < HEADER_RESERVED_BYTES {
+        let byte = unsafe { core::ptr::read(image.add(HEADER_RESERVED_OFF + i)) };
+        if byte != 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 pub fn min_image_bytes() -> usize {

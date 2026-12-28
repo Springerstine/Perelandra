@@ -118,10 +118,54 @@ pub unsafe fn restore(area: *const XsaveArea) -> Result<(), &'static str> {
     if used < area::min_image_bytes() || used > live || used > XSAVE_AREA_BYTES {
         return Err("xsave area used size is invalid");
     }
+    if !area::header_ok_for_restore(image) {
+        return Err("xsave header is not standard format");
+    }
     unsafe {
         area::xrstor64(image);
     }
     Ok(())
+}
+
+/// Per-CPU FPU/XSAVE bring-up without the BSP COM1 round trip.
+pub fn init_cpu() -> Result<(), &'static str> {
+    if !READY.load(Ordering::Acquire) {
+        return Err("p8-4 xsave is not installed");
+    }
+    if !cpuid::xsave_supported() {
+        return Err("xsave is not available");
+    }
+    if !cpuid::osxsave_enabled() {
+        return Err("osxsave is not enabled");
+    }
+    let xcr0 = regs::xgetbv_xcr0();
+    if xcr0 & u64::from(cpuid::XCR0_AVX) != u64::from(cpuid::XCR0_AVX) {
+        return Err("xcr0 bits 0-2 are not enabled");
+    }
+    regs::configure_cr4()?;
+    regs::configure_cr0();
+    if !regs::cr4_sse_ok() {
+        return Err("cr4 osfxsr/osxmmexcpt/osxsave mismatch");
+    }
+    if !regs::cr0_eager_ok() {
+        return Err("cr0 mp/em/ts mismatch");
+    }
+    regs::load_init_control();
+    if regs::read_fcw() != FCW_INIT {
+        return Err("fcw init mismatch");
+    }
+    if regs::read_mxcsr() != MXCSR_INIT {
+        return Err("mxcsr init mismatch");
+    }
+    Ok(())
+}
+
+/// Zero XMM/YMM and reload the P8-4 control words.
+pub fn scrub_domain() {
+    unsafe {
+        core::arch::asm!("vzeroall", options(nomem, nostack, preserves_flags));
+    }
+    regs::load_init_control();
 }
 
 /// Round-trip FCW, MXCSR, and the XSAVE image without kernel SIMD math.

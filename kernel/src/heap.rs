@@ -6,6 +6,8 @@
 //! heap is allowed to free. `alloc` zeroes a frame before returning it.
 //! Region starts are rounded up so a partial first page is not claimed.
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use crate::limine_req::{self, MemRegion};
 use crate::uart::{com1_hex_u32, com1_hex_u64, com1_log};
 
@@ -18,6 +20,25 @@ const USABLE: u64 = 0;
 static mut BITMAP: [u64; WORDS] = [0; WORDS];
 static mut OWNED: [u64; WORDS] = [0; WORDS];
 static mut HHDM: u64 = 0;
+static LOCK: AtomicBool = AtomicBool::new(false);
+
+struct Guard;
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        LOCK.store(false, Ordering::Release);
+    }
+}
+
+fn lock() -> Guard {
+    while LOCK
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+    Guard
+}
 
 pub fn init(
     hhdm: u64,
@@ -99,6 +120,7 @@ pub fn round_trip() -> Result<(), &'static str> {
 
 /// Allocate one zeroed frame. The pointer is the HHDM address of usable RAM.
 pub(crate) fn alloc() -> Option<*mut u32> {
+    let _guard = lock();
     let pfn = unsafe { take_free()? };
     let phys = (pfn as u64) << 12;
     let virt = phys.wrapping_add(unsafe { HHDM });
@@ -121,6 +143,7 @@ fn free(ptr: *mut u32) -> Result<(), &'static str> {
         return Err("free pointer");
     }
     let pfn = pfn as usize;
+    let _guard = lock();
     unsafe {
         if !is_owned(pfn) || is_free(pfn) {
             return Err("free pointer");

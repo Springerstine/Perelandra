@@ -9,7 +9,7 @@
 //!
 //! Lookup fails closed: empty slot, stale generation, old epoch, or a
 //! missing right. Insert never adds a right the caller did not name.
-//! `main` does not install the table in this commit.
+//! `syscall::init` installs the table during boot.
 
 #![allow(dead_code)]
 
@@ -199,11 +199,10 @@ pub fn insert(
         if slot.kind != CapKind::Empty {
             continue;
         }
-        let generation = if slot.generation == u32::MAX {
-            return Err("capability generation exhausted");
-        } else {
-            slot.generation.wrapping_add(1).max(1)
-        };
+        if slot.generation == u32::MAX {
+            continue;
+        }
+        let generation = slot.generation.wrapping_add(1).max(1);
         *slot = CapSlot {
             generation,
             rights,
@@ -242,7 +241,7 @@ pub fn revoke(table: &mut CapTable, handle: CapHandle) -> Result<(), &'static st
     if slot.kind == CapKind::Empty || slot.generation != handle.generation {
         return Err("capability generation stale");
     }
-    let next = slot.generation.wrapping_add(1);
+    let next = slot.generation.saturating_add(1);
     *slot = CapSlot {
         generation: next,
         ..CapSlot::empty()

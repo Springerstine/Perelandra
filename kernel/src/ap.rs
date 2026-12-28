@@ -9,8 +9,9 @@
 //! 2. Load the kernel CR3 (`cpu::PerCpu::cr3`).
 //! 3. Load this CPU's GDT, TSS (IST stacks), and IDT.
 //! 4. Set CR4.OSXSAVE and XCR0 bits 0–2.
-//! 5. Arm the LAPIC timer.
-//! 6. Report on COM1 under the all-output lock (`uart` DA-PER9-2).
+//! 5. Run the shared FPU/XSAVE init and program syscall MSRs.
+//! 6. Arm the LAPIC timer.
+//! 7. Report on COM1 under the all-output lock (`uart` DA-PER9-2).
 //!
 //! DA-PER9-1 is step 2 through step 5: the AP loads the kernel CR3 and its
 //! own tables before COM1 or interrupts.
@@ -39,6 +40,8 @@ pub fn bring_up(cpu: &MpCpu) -> Result<PerCpu, &'static str> {
     cpu::load_cr3(index)?;
     cpu::load_tables(index)?;
     cpu::enable_xcr0(index)?;
+    crate::xsave::init_cpu()?;
+    crate::syscall::install_cpu(index, slot.kernel_stack_top)?;
     cpu::arm_lapic_timer(index)?;
     cpu::mark_ready(index);
     cpu::get(index).ok_or("ap slot")

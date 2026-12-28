@@ -26,6 +26,10 @@ const NX: u64 = 1 << 63;
 const ADDR: u64 = 0x000f_ffff_ffff_f000;
 const CR0_WP: u64 = 1 << 16;
 const CR4_PGE: u64 = 1 << 7;
+const CR4_SMEP: u64 = 1 << 20;
+const CR4_SMAP: u64 = 1 << 21;
+const CPUID7_SMEP: u32 = 1 << 7;
+const CPUID7_SMAP: u32 = 1 << 20;
 
 const USABLE: u64 = 0;
 const ACPI_RECLAIMABLE: u64 = 2;
@@ -115,8 +119,10 @@ pub fn init() -> Result<(), &'static str> {
     }
     clear_pge();
     enable_pge()?;
+    enable_smep_smap();
 
     report(pml4, hhdm, guard)?;
+    report_smep_smap();
     reject_write_exec()?;
     check_stacks(hhdm)?;
     heap::init(hhdm, &regions[..count], guard, &taken.spans[..taken.len])?;
@@ -576,6 +582,50 @@ fn clear_pge() {
             options(nomem, nostack),
         );
     }
+}
+
+fn report_smep_smap() {
+    let cr4 = read_cr4();
+    com1_log("perelandra: smep ");
+    com1_log(if cr4 & CR4_SMEP != 0 { "1" } else { "0" });
+    com1_log(" smap ");
+    com1_log(if cr4 & CR4_SMAP != 0 { "1" } else { "0" });
+    com1_log("\n");
+}
+
+fn enable_smep_smap() {
+    let max = cpuid(0).0;
+    if max < 7 {
+        return;
+    }
+    let ebx = cpuid7_ebx();
+    unsafe {
+        if ebx & CPUID7_SMEP != 0 {
+            core::arch::asm!(
+                "mov {tmp}, cr4",
+                "or {tmp}, {bit}",
+                "mov cr4, {tmp}",
+                bit = in(reg) CR4_SMEP,
+                tmp = out(reg) _,
+                options(nomem, nostack),
+            );
+        }
+        if ebx & CPUID7_SMAP != 0 {
+            core::arch::asm!(
+                "mov {tmp}, cr4",
+                "or {tmp}, {bit}",
+                "mov cr4, {tmp}",
+                bit = in(reg) CR4_SMAP,
+                tmp = out(reg) _,
+                options(nomem, nostack),
+            );
+        }
+    }
+}
+
+fn cpuid7_ebx() -> u32 {
+    let result = core::arch::x86_64::__cpuid_count(7, 0);
+    result.ebx
 }
 
 fn enable_pge() -> Result<(), &'static str> {

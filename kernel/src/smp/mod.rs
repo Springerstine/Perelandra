@@ -34,9 +34,14 @@ const CR4_OSXSAVE: u64 = 1 << 18;
 const EFER_NXE: u64 = 1 << 11;
 const IA32_APIC_BASE: u32 = 0x1b;
 const IA32_GS_BASE: u32 = 0xc000_0101;
+const IA32_KERNEL_GS_BASE: u32 = 0xc000_0102;
 const APIC_ENABLE: u64 = 1 << 11;
 const APIC_X2: u64 = 1 << 10;
-const GDT_ENTRIES: usize = 5;
+const GDT_ENTRIES: usize = 7;
+const CR4_SMEP: u64 = 1 << 20;
+const CR4_SMAP: u64 = 1 << 21;
+const CPUID7_SMEP: u32 = 1 << 7;
+const CPUID7_SMAP: u32 = 1 << 20;
 const TSS_BYTES: usize = 104;
 const IDT_LEN: usize = 256;
 const KERNEL_CODE: u16 = 0x08;
@@ -292,12 +297,16 @@ pub fn load_cpu_tables(gdt: u64, tss: u64, idt: u64, gs_base: u64) -> Result<(),
     unsafe {
         lgdt_ltr(gdt);
         lidt(idt);
-        wrmsr(IA32_GS_BASE, gs_base);
+        // Kernel GS stays 0. The per-CPU syscall scratch lives in
+        // IA32_KERNEL_GS_BASE so `swapgs` can reach it from ring 3.
+        wrmsr(IA32_GS_BASE, 0);
+        wrmsr(IA32_KERNEL_GS_BASE, gs_base);
         clear_iopl();
     }
     enable_wp();
     enable_nxe()?;
     enable_pge()?;
+    enable_smep_smap();
     let tr = read_tr();
     if tr != TSS_SELECTOR {
         return Err("tss selector");
@@ -460,7 +469,21 @@ unsafe fn write_gdt(index: usize) {
         let desc = tss_descriptor(tss_base, (TSS_BYTES as u32) - 1);
         (*gdt).0[3] = desc[0];
         (*gdt).0[4] = desc[1];
+        // User slots stay after the 16-byte TSS: USER_DS 0x2b, USER_CS 0x33.
+        (*gdt).0[5] = 0x0000_f200_0000_0000;
+        (*gdt).0[6] = 0x0020_fa00_0000_0000;
     }
+}
+
+/// Point this CPU's TSS RSP0 at `rsp0`. Used before a ring-3 switch.
+pub fn set_rsp0(index: usize, rsp0: u64) -> Result<(), &'static str> {
+    if index >= MAX_CPUS || rsp0 == 0 {
+        return Err("rsp0");
+    }
+    unsafe {
+        write_u64((*(&raw mut TSS[index])).0.as_mut_ptr(), 4, rsp0);
+    }
+    Ok(())
 }
 
 unsafe fn lgdt_ltr(gdt: u64) {
@@ -610,6 +633,35 @@ fn enable_wp() {
             tmp = out(reg) _,
             options(nomem, nostack),
         );
+    }
+}
+
+fn enable_smep_smap() {
+    if cpuid(0, 0).0 < 7 {
+        return;
+    }
+    let ebx = cpuid(7, 0).1;
+    unsafe {
+        if ebx & CPUID7_SMEP != 0 {
+            core::arch::asm!(
+                "mov {tmp}, cr4",
+                "or {tmp}, {bit}",
+                "mov cr4, {tmp}",
+                bit = in(reg) CR4_SMEP,
+                tmp = out(reg) _,
+                options(nomem, nostack),
+            );
+        }
+        if ebx & CPUID7_SMAP != 0 {
+            core::arch::asm!(
+                "mov {tmp}, cr4",
+                "or {tmp}, {bit}",
+                "mov cr4, {tmp}",
+                bit = in(reg) CR4_SMAP,
+                tmp = out(reg) _,
+                options(nomem, nostack),
+            );
+        }
     }
 }
 
