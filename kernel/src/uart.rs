@@ -13,6 +13,16 @@
 //! CR LF. COM2 is the port a QEMU host bridge may use later. This slice does
 //! not speak that protocol. Both ports leave the interrupt enable register
 //! at 0 and never read the receive buffer.
+//!
+//! COM1 lock contract (P9-1, DA-PER9-2): every COM1 record from every CPU
+//! is written while the lock is held. The lock is not recursive. Wave 0
+//! publishes [`com1_lock`] and [`com1_unlock`]. Today only
+//! [`com1_cpu_report`] takes the lock; `com1_log` and the hex/dec helpers
+//! stay unlocked so this commit does not change boot output. P9-1 holds
+//! the lock across a whole record, including those helpers.
+//!
+//! DA-PER9-1 is not a UART change: an AP loads kernel CR3 and its own
+//! GDT/TSS/IDT/stacks before it prints. See `ap` and `cpu`.
 
 #[cfg(feature = "qemu")]
 use crate::x86::{inb, outb};
@@ -113,6 +123,19 @@ pub fn com1_cpu_report(index: u64, lapic: u32, bsp: bool) {
 }
 
 static COM1_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Acquire the COM1 lock. P9-1 callers hold it for one whole record.
+/// Not recursive. Pair with [`com1_unlock`].
+#[allow(dead_code)]
+pub fn com1_lock() {
+    lock_com1();
+}
+
+/// Release the COM1 lock taken by [`com1_lock`].
+#[allow(dead_code)]
+pub fn com1_unlock() {
+    unlock_com1();
+}
 
 fn lock_com1() {
     while COM1_LOCK

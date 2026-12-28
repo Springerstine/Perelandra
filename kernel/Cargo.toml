@@ -12,4 +12,11 @@ description = "Perelandra ring-0 kernel (x86_64, no_std)"
 # Leaving it off does not close C-1, T-3, or R-13.
 qemu = []
 
+# Wave 0 contract modules, declared from kernel/src/main.rs:
+#   cpu, ap     P9-1 per-CPU state and AP bring-up
+#   xsave       P8-4 FPU/XSAVE save and restore
+#   cap         capability table
+#   syscall     ring-3 entry, copy helpers, syscall numbers
+# Later slices fill those modules. This manifest stays frozen.
+
 [dependencies]

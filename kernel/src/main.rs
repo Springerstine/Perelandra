@@ -5,8 +5,11 @@
 #![no_std]
 #![no_main]
 
+mod ap;
 mod avx;
 mod band;
+mod cap;
+mod cpu;
 mod gdt;
 mod heap;
 mod idt;
@@ -14,8 +17,10 @@ mod limine_req;
 mod mp;
 mod paging;
 mod pci;
+mod syscall;
 mod uart;
 mod x86;
+mod xsave;
 
 use core::panic::PanicInfo;
 
