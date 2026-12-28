@@ -5,24 +5,38 @@
 #![no_std]
 #![no_main]
 
+mod agent;
 mod ap;
+mod approval;
+mod audit;
 mod avx;
 mod band;
+mod blk;
+mod broker;
+mod canary;
 mod cap;
 mod cpu;
 mod gdt;
 mod heap;
 mod idt;
+mod input;
+mod killswitch;
 mod limine_req;
 mod mp;
 mod paging;
 mod pci;
+mod receipt;
 mod sched;
+mod sha256;
+mod store;
 mod syscall;
 mod uaccess;
 mod uaddr;
 mod uart;
 mod utest;
+mod virtio_blk;
+mod w2exit;
+mod write_guard;
 mod x86;
 mod xsave;
 
