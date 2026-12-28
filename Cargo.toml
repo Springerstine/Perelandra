@@ -1,3 +1,6 @@
 [workspace]
 resolver = "3"
 members = ["kernel"]
+
+# Wave 0 freezes this workspace manifest. Kernel contract modules are
+# declared in kernel/src/main.rs and named in kernel/Cargo.toml.

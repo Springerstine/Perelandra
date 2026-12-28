@@ -309,6 +309,14 @@ if ! grep -E '^perelandra: avx2 xsave 1 avx 1 avx2 1 osxsave 1 xcr0 0x00000007(\
     echo "COM1 log has no AVX2 line" >&2
     exit 1
 fi
+if ! grep -E '^perelandra: xsave area 0x[0-9a-f]{8} osfxsr 1 osxmmexcpt 1 mp 1 em 0 ts 0 fcw 0x0000037f mxcsr 0x00001f80(\\x0d)?$' "$log" >/dev/null; then
+    echo "COM1 log has no XSAVE setup line" >&2
+    exit 1
+fi
+if ! grep -E '^perelandra: xsave save restore ok(\\x0d)?$' "$log" >/dev/null; then
+    echo "COM1 log has no XSAVE save/restore line" >&2
+    exit 1
+fi
 if ! grep -E '^perelandra: mp cpus 2(\\x0d)?$' "$log" >/dev/null; then
     echo "COM1 log has no two-CPU count" >&2
     exit 1
@@ -325,7 +333,13 @@ if ! grep -E '^perelandra: cpu [01] lapic 0x[0-9a-f]{8} bsp(\\x0d)?$' "$log" >/d
     echo "COM1 log has no bootstrap CPU line" >&2
     exit 1
 fi
-if ! grep -F "io 0 mem 0 bm 0 cleared" "$log" >/dev/null; then
+# DA-PER10-1: the AHCI function is ICH9 8086:2922. Match a full COM1 line
+# so a later substring cannot stand in for the command-register read-back.
+if ! grep -E '^perelandra: pci dev [0-9]+ func [0-9]+ id 0x00008086:0x00002922 cmd 0x[0-9a-f]{8} io 0 mem 0 bm 0 cleared(\\x0d)?$' "$log" >/dev/null; then
+    echo "COM1 log has no cleared AHCI PCI command read-back" >&2
+    exit 1
+fi
+if ! grep -E '^perelandra: pci dev [0-9]+ func [0-9]+ id 0x[0-9a-f]{8}:0x[0-9a-f]{8} cmd 0x[0-9a-f]{8} io 0 mem 0 bm 0 cleared(\\x0d)?$' "$log" >/dev/null; then
     echo "COM1 log has no cleared PCI command read-back" >&2
     exit 1
 fi

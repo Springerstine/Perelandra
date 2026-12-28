@@ -5,8 +5,11 @@
 #![no_std]
 #![no_main]
 
+mod ap;
 mod avx;
 mod band;
+mod cap;
+mod cpu;
 mod gdt;
 mod heap;
 mod idt;
@@ -14,8 +17,10 @@ mod limine_req;
 mod mp;
 mod paging;
 mod pci;
+mod syscall;
 mod uart;
 mod x86;
+mod xsave;
 
 use core::panic::PanicInfo;
 
@@ -88,6 +93,16 @@ extern "C" fn kernel_main() -> ! {
         x86::debug_exit(EXIT_FAIL);
     }
 
+    // Install the capability table and the early user GDT slots.
+    // Each CPU later reloads a 7-entry GDT and programs syscall MSRs.
+    // Ring 3 stays closed until a user address space exists.
+    if let Err(err) = syscall::init() {
+        uart::com1_log("perelandra: syscall ");
+        uart::com1_log(err);
+        uart::com1_log("\n");
+        x86::debug_exit(EXIT_FAIL);
+    }
+
     #[cfg(feature = "qemu")]
     if let Err(err) = idt::overflow_df_test() {
         uart::com1_log("perelandra: stack ");
@@ -98,6 +113,13 @@ extern "C" fn kernel_main() -> ! {
 
     if let Err(err) = avx::init() {
         uart::com1_log("perelandra: avx2 ");
+        uart::com1_log(err);
+        uart::com1_log("\n");
+        x86::debug_exit(EXIT_FAIL);
+    }
+
+    if let Err(err) = xsave::init() {
+        uart::com1_log("perelandra: xsave ");
         uart::com1_log(err);
         uart::com1_log("\n");
         x86::debug_exit(EXIT_FAIL);
