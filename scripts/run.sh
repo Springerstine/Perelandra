@@ -309,6 +309,14 @@ if ! grep -E '^perelandra: avx2 xsave 1 avx 1 avx2 1 osxsave 1 xcr0 0x00000007(\
     echo "COM1 log has no AVX2 line" >&2
     exit 1
 fi
+if ! grep -E '^perelandra: xsave area 0x[0-9a-f]{8} osfxsr 1 osxmmexcpt 1 mp 1 em 0 ts 0 fcw 0x0000037f mxcsr 0x00001f80(\\x0d)?$' "$log" >/dev/null; then
+    echo "COM1 log has no XSAVE setup line" >&2
+    exit 1
+fi
+if ! grep -E '^perelandra: xsave save restore ok(\\x0d)?$' "$log" >/dev/null; then
+    echo "COM1 log has no XSAVE save/restore line" >&2
+    exit 1
+fi
 if ! grep -E '^perelandra: mp cpus 2(\\x0d)?$' "$log" >/dev/null; then
     echo "COM1 log has no two-CPU count" >&2
     exit 1

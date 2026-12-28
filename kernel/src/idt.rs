@@ -253,6 +253,14 @@ extern "C" fn exception_entry(frame: *mut Saved) {
         }
         return;
     }
+    // Eager XSAVE keeps CR0.TS clear, so #NM is a fault, not a lazy switch.
+    // #XM is the SIMD floating-point exception. Record the hit, then fail.
+    if vector == 7 {
+        crate::xsave::handle_nm();
+    }
+    if vector == 19 {
+        crate::xsave::handle_xm();
+    }
     com1_log("perelandra: exception ");
     com1_dec(vector);
     com1_log("\n");
