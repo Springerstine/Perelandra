@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Capability-table contract.
+//! Capability table.
 //!
 //! A handle is a per-process slot index plus a generation. User mode never
 //! sees an object pointer (security §4, T-10). Month-1 revocation is a
 //! 64-bit epoch (TL ruling c). The derivation tree waits until a process
 //! gets the grant right.
 //!
-//! Wave 0 freezes the types and lookup signatures. It does not allocate a
-//! table, mint a token, or check a right.
+//! Lookup fails closed: empty slot, stale generation, old epoch, or a
+//! missing right. Insert never adds a right the caller did not name.
+//! `main` does not install the table in this commit.
 
 #![allow(dead_code)]
+
+use core::sync::atomic::{AtomicBool, Ordering};
 
 /// Rights bits. A derived cap may keep these bits or drop them, never add.
 pub const RIGHT_READ: u32 = 1 << 0;
@@ -19,6 +22,9 @@ pub const RIGHT_DELETE: u32 = 1 << 2;
 pub const RIGHT_EXEC: u32 = 1 << 3;
 pub const RIGHT_GRANT: u32 = 1 << 4;
 pub const RIGHT_NET_SEND: u32 = 1 << 5;
+
+const RIGHT_ALL: u32 =
+    RIGHT_READ | RIGHT_WRITE | RIGHT_DELETE | RIGHT_EXEC | RIGHT_GRANT | RIGHT_NET_SEND;
 
 /// Month-1 AI domain epoch. Bumped by the kill switch and by revoke-all.
 pub type Epoch = u64;
@@ -85,26 +91,221 @@ impl CapTable {
     }
 }
 
-/// Resolve `handle` and require `rights`. Wave 0 always fails closed.
-pub fn lookup(
-    _table: &CapTable,
-    _handle: CapHandle,
-    _rights: u32,
-) -> Result<CapSlot, &'static str> {
-    Err("capability table is not installed")
+static INSTALLED: AtomicBool = AtomicBool::new(false);
+static LOCK: AtomicBool = AtomicBool::new(false);
+static mut TABLE: CapTable = CapTable::empty();
+
+struct Guard;
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        LOCK.store(false, Ordering::Release);
+    }
 }
 
-/// Insert a slot. Wave 0 does not mint caps.
+fn lock() -> Guard {
+    while LOCK
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+    Guard
+}
+
+fn table_mut() -> &'static mut CapTable {
+    // SAFETY: the caller holds [`LOCK`]. The table lives for the life of
+    // the kernel. Ring 3 is not entered, so no other CPU races this yet;
+    // the lock is the month-1 SMP rule for the capability table.
+    unsafe { &mut *(&raw mut TABLE) }
+}
+
+fn table_ref() -> &'static CapTable {
+    unsafe { &*(&raw const TABLE) }
+}
+
+fn rights_ok(rights: u32) -> bool {
+    rights != 0 && rights & !RIGHT_ALL == 0
+}
+
+fn kind_ok(kind: CapKind) -> bool {
+    !matches!(kind, CapKind::Empty)
+}
+
+/// Install an empty table at epoch 1. Safe to call more than once.
+pub fn install() {
+    let _guard = lock();
+    let table = table_mut();
+    *table = CapTable::empty();
+    table.epoch = 1;
+    INSTALLED.store(true, Ordering::Release);
+}
+
+pub fn is_installed() -> bool {
+    INSTALLED.load(Ordering::Acquire)
+}
+
+/// Resolve `handle` and require `rights`. Fails closed.
+pub fn lookup(table: &CapTable, handle: CapHandle, rights: u32) -> Result<CapSlot, &'static str> {
+    if !rights_ok(rights) {
+        return Err("capability rights rejected");
+    }
+    let index = handle.index as usize;
+    if index >= CAP_SLOTS {
+        return Err("capability index out of range");
+    }
+    let slot = table.slots[index];
+    if slot.kind == CapKind::Empty {
+        return Err("capability slot empty");
+    }
+    if slot.generation != handle.generation {
+        return Err("capability generation stale");
+    }
+    if slot.epoch != table.epoch {
+        return Err("capability epoch stale");
+    }
+    if slot.rights & rights != rights {
+        return Err("capability rights missing");
+    }
+    Ok(slot)
+}
+
+/// Look up a handle in the installed kernel table.
+pub fn lookup_installed(handle: CapHandle, rights: u32) -> Result<CapSlot, &'static str> {
+    if !is_installed() {
+        return Err("capability table is not installed");
+    }
+    let _guard = lock();
+    lookup(table_ref(), handle, rights)
+}
+
+/// Insert a slot. Generation 0 is never handed out.
 pub fn insert(
-    _table: &mut CapTable,
-    _kind: CapKind,
-    _rights: u32,
-    _object: u64,
+    table: &mut CapTable,
+    kind: CapKind,
+    rights: u32,
+    object: u64,
 ) -> Result<CapHandle, &'static str> {
-    Err("capability table is not installed")
+    if !kind_ok(kind) {
+        return Err("capability kind rejected");
+    }
+    if !rights_ok(rights) {
+        return Err("capability rights rejected");
+    }
+    if table.epoch == 0 {
+        return Err("capability table is not installed");
+    }
+    for (index, slot) in table.slots.iter_mut().enumerate() {
+        if slot.kind != CapKind::Empty {
+            continue;
+        }
+        let generation = if slot.generation == u32::MAX {
+            return Err("capability generation exhausted");
+        } else {
+            slot.generation.wrapping_add(1).max(1)
+        };
+        *slot = CapSlot {
+            generation,
+            rights,
+            kind,
+            object,
+            epoch: table.epoch,
+        };
+        return Ok(CapHandle {
+            index: index as u32,
+            generation,
+        });
+    }
+    Err("capability table full")
+}
+
+/// Insert into the installed kernel table.
+pub fn insert_installed(
+    kind: CapKind,
+    rights: u32,
+    object: u64,
+) -> Result<CapHandle, &'static str> {
+    if !is_installed() {
+        return Err("capability table is not installed");
+    }
+    let _guard = lock();
+    insert(table_mut(), kind, rights, object)
+}
+
+/// Drop one slot and bump its generation so the old handle fails.
+pub fn revoke(table: &mut CapTable, handle: CapHandle) -> Result<(), &'static str> {
+    let index = handle.index as usize;
+    if index >= CAP_SLOTS {
+        return Err("capability index out of range");
+    }
+    let slot = &mut table.slots[index];
+    if slot.kind == CapKind::Empty || slot.generation != handle.generation {
+        return Err("capability generation stale");
+    }
+    let next = slot.generation.wrapping_add(1);
+    *slot = CapSlot {
+        generation: next,
+        ..CapSlot::empty()
+    };
+    Ok(())
+}
+
+/// Derive a cap with the same rights or fewer. Requires [`RIGHT_GRANT`].
+/// Month 1 still has no derivation tree; this only mints a sibling slot.
+pub fn derive(
+    table: &mut CapTable,
+    handle: CapHandle,
+    rights: u32,
+) -> Result<CapHandle, &'static str> {
+    let parent = lookup(table, handle, RIGHT_GRANT)?;
+    if rights & !parent.rights != 0 {
+        return Err("derived capability would add rights");
+    }
+    insert(table, parent.kind, rights, parent.object)
 }
 
 /// Bump the table epoch. Existing handles fail the next lookup.
-pub fn bump_epoch(_table: &mut CapTable) -> Epoch {
-    0
+pub fn bump_epoch(table: &mut CapTable) -> Epoch {
+    table.epoch = table.epoch.wrapping_add(1);
+    if table.epoch == 0 {
+        table.epoch = 1;
+    }
+    table.epoch
+}
+
+/// Bump the installed table epoch.
+pub fn bump_installed_epoch() -> Result<Epoch, &'static str> {
+    if !is_installed() {
+        return Err("capability table is not installed");
+    }
+    let _guard = lock();
+    Ok(bump_epoch(table_mut()))
+}
+
+/// Host-free checks the later boot path can run. Does not enter ring 3.
+pub fn self_check() -> Result<(), &'static str> {
+    let mut table = CapTable::empty();
+    table.epoch = 1;
+    let handle = insert(
+        &mut table,
+        CapKind::Memory,
+        RIGHT_READ | RIGHT_WRITE,
+        0x1000,
+    )?;
+    lookup(&table, handle, RIGHT_READ)?;
+    if lookup(&table, handle, RIGHT_EXEC).is_ok() {
+        return Err("lookup accepted a missing right");
+    }
+    let stale = CapHandle {
+        index: handle.index,
+        generation: handle.generation.wrapping_add(1),
+    };
+    if lookup(&table, stale, RIGHT_READ).is_ok() {
+        return Err("lookup accepted a stale generation");
+    }
+    bump_epoch(&mut table);
+    if lookup(&table, handle, RIGHT_READ).is_ok() {
+        return Err("lookup accepted a stale epoch");
+    }
+    Ok(())
 }

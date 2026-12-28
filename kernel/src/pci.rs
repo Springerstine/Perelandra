@@ -2,9 +2,11 @@
 
 //! PCI allow-list for bus 0.
 //!
-//! Every function that is not qemu-xhci, a QEMU display, or virtio has
-//! I/O decode, memory decode, and bus master cleared in the command
-//! register. The command word is read back. Bridges are not walked.
+//! Every function that is not qemu-xhci, a QEMU display, or virtio-blk
+//! (`1af4:1001` transitional, `1af4:1042` modern) has I/O decode, memory
+//! decode, and bus master cleared in the command register. The command
+//! word is read back. Bridges are not walked. No other virtio ID is
+//! allowed, including virtio-net.
 
 use crate::uart::{com1_dec, com1_hex_u32, com1_log};
 use crate::x86::{inl, inw, outl, outw};
@@ -59,8 +61,12 @@ pub fn apply() -> Result<(), &'static str> {
 fn allowed(vendor: u16, device: u16) -> bool {
     matches!(
         (vendor, device),
-        (0x1b36, 0x000d) | (0x1234, 0x1111) | (0x1b36, 0x0100)
-    ) || vendor == 0x1af4
+        (0x1b36, 0x000d)
+            | (0x1234, 0x1111)
+            | (0x1b36, 0x0100)
+            | (0x1af4, 0x1001)
+            | (0x1af4, 0x1042)
+    )
 }
 
 fn report(dev: u8, func: u8, vendor: u16, device: u16, command: u16, allow: bool) {
