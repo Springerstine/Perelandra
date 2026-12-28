@@ -24,6 +24,12 @@ fn isr_stubs() -> String {
 isr_common:
     cli
     push rax
+    # Clear AC before any kernel handler runs. SMAP is CR4 bit 21.
+    mov rax, cr4
+    test rax, 0x200000
+    jz .Lisr_no_smap
+    clac
+.Lisr_no_smap:
     push rcx
     push rdx
     push rbx

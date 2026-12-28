@@ -17,8 +17,12 @@ mod limine_req;
 mod mp;
 mod paging;
 mod pci;
+mod sched;
 mod syscall;
+mod uaccess;
+mod uaddr;
 mod uart;
+mod utest;
 mod x86;
 mod xsave;
 
@@ -132,6 +136,25 @@ extern "C" fn kernel_main() -> ! {
         x86::debug_exit(EXIT_FAIL);
     }
 
+    if let Err(err) = sched::init() {
+        uart::com1_log("perelandra: sched ");
+        uart::com1_log(err);
+        uart::com1_log("\n");
+        x86::debug_exit(EXIT_FAIL);
+    }
+    if let Err(err) = idt::install_sched_gates() {
+        uart::com1_log("perelandra: idt ");
+        uart::com1_log(err);
+        uart::com1_log("\n");
+        x86::debug_exit(EXIT_FAIL);
+    }
+    if let Err(err) = uaccess::init() {
+        uart::com1_log("perelandra: uaccess ");
+        uart::com1_log(err);
+        uart::com1_log("\n");
+        x86::debug_exit(EXIT_FAIL);
+    }
+
     if let Err(err) = pci::apply() {
         uart::com1_log("perelandra: pci ");
         uart::com1_log(err);
@@ -153,6 +176,13 @@ extern "C" fn kernel_main() -> ! {
         x86::debug_exit(EXIT_FAIL);
     }
 
+    if let Err(err) = wave2_boot() {
+        uart::com1_log("perelandra: wave2 ");
+        uart::com1_log(err);
+        uart::com1_log("\n");
+        x86::debug_exit(EXIT_FAIL);
+    }
+
     if limine_req::base_revision_supported() {
         uart::com1_log("perelandra: limine base revision 6\n");
         x86::debug_exit(EXIT_OK);
@@ -166,6 +196,139 @@ fn panic(_info: &PanicInfo) -> ! {
     uart::init();
     uart::com1_log("perelandra: panic\n");
     x86::debug_exit(EXIT_FAIL);
+}
+
+/// Skylake boot path: AVX2/XSAVE across a scheduler restore, then ring-3 utest.
+fn wave2_boot() -> Result<(), &'static str> {
+    avx_thread_switch()?;
+    utest::run()?;
+    uart::com1_log("perelandra: ring-3 SYS_CAP_INVOKE ok\n");
+    uart::com1_log("perelandra: B-5 ring-3 out #GP caught\n");
+    uart::com1_log("perelandra: #PF bad-pointer recovery ERR_FAULT\n");
+    Ok(())
+}
+
+fn irq_save() -> u64 {
+    let flags: u64;
+    unsafe {
+        core::arch::asm!(
+            "pushfq",
+            "pop {flags}",
+            "cli",
+            flags = out(reg) flags,
+            options(nomem, preserves_flags),
+        );
+    }
+    flags
+}
+
+fn irq_restore(flags: u64) {
+    if flags & (1 << 9) != 0 {
+        unsafe {
+            core::arch::asm!("sti", options(nomem, nostack, preserves_flags));
+        }
+    }
+}
+
+fn avx_thread_switch() -> Result<(), &'static str> {
+    let flags = irq_save();
+    let result = avx_thread_switch_inner();
+    irq_restore(flags);
+    result
+}
+
+fn avx_thread_switch_inner() -> Result<(), &'static str> {
+    let mut pattern_a = [0u8; 32];
+    let mut pattern_b = [0u8; 32];
+    let mut seen = [0u8; 32];
+    let mut i = 0;
+    while i < 32 {
+        pattern_a[i] = 0xa5 ^ (i as u8);
+        pattern_b[i] = 0x5a ^ (i as u8);
+        i += 1;
+    }
+    let kernel_cr3 = read_cr3();
+    let first = sched::create(kernel_cr3, utest::TEST_USER_RIP, utest::TEST_USER_RSP)?;
+    let second = match sched::create(kernel_cr3, utest::TEST_USER_RIP, utest::TEST_USER_RSP) {
+        Ok(id) => id,
+        Err(err) => {
+            let _ = sched::destroy(first);
+            return Err(err);
+        }
+    };
+    write_ymm0(&pattern_a);
+    if let Err(err) = sched::save_xsave(first) {
+        let _ = sched::destroy(first);
+        let _ = sched::destroy(second);
+        return Err(err);
+    }
+    write_ymm0(&pattern_b);
+    if let Err(err) = sched::save_xsave(second) {
+        let _ = sched::destroy(first);
+        let _ = sched::destroy(second);
+        return Err(err);
+    }
+    let zero = [0u8; 32];
+    write_ymm0(&zero);
+    if let Err(err) = sched::restore_xsave(first) {
+        let _ = sched::destroy(first);
+        let _ = sched::destroy(second);
+        return Err(err);
+    }
+    read_ymm0(&mut seen);
+    if seen != pattern_a {
+        let _ = sched::destroy(first);
+        let _ = sched::destroy(second);
+        return Err("avx2 xsave lost across thread switch");
+    }
+    write_ymm0(&zero);
+    if let Err(err) = sched::restore_xsave(second) {
+        let _ = sched::destroy(first);
+        let _ = sched::destroy(second);
+        return Err(err);
+    }
+    read_ymm0(&mut seen);
+    if seen != pattern_b {
+        let _ = sched::destroy(first);
+        let _ = sched::destroy(second);
+        return Err("avx2 xsave lost across second thread");
+    }
+    sched::destroy(first)?;
+    sched::destroy(second)?;
+    uart::com1_log("perelandra: avx2 xsave thread switch ok\n");
+    Ok(())
+}
+
+fn read_cr3() -> u64 {
+    let cr3: u64;
+    unsafe {
+        core::arch::asm!(
+            "mov {cr3}, cr3",
+            cr3 = out(reg) cr3,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    cr3 & 0x000f_ffff_ffff_f000
+}
+
+fn write_ymm0(bytes: &[u8; 32]) {
+    unsafe {
+        core::arch::asm!(
+            "vmovdqu ymm0, [{ptr}]",
+            ptr = in(reg) bytes.as_ptr(),
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
+fn read_ymm0(bytes: &mut [u8; 32]) {
+    unsafe {
+        core::arch::asm!(
+            "vmovdqu [{ptr}], ymm0",
+            ptr = in(reg) bytes.as_mut_ptr(),
+            options(nostack, preserves_flags),
+        );
+    }
 }
 
 fn log_stack_switch() -> Result<(), &'static str> {

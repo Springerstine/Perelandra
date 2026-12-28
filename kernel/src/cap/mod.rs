@@ -231,6 +231,15 @@ pub fn insert_installed(
     insert(table_mut(), kind, rights, object)
 }
 
+/// Drop one installed slot and bump its generation so the old handle fails.
+pub fn revoke_installed(handle: CapHandle) -> Result<(), &'static str> {
+    if !is_installed() {
+        return Err("capability table is not installed");
+    }
+    let _guard = lock();
+    revoke(table_mut(), handle)
+}
+
 /// Drop one slot and bump its generation so the old handle fails.
 pub fn revoke(table: &mut CapTable, handle: CapHandle) -> Result<(), &'static str> {
     let index = handle.index as usize;
