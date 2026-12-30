@@ -1,0 +1,4 @@
+{
+  "name": "perelandra",
+  "install": "bash .cursor/install-tools.sh"
+}
