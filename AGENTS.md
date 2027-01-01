@@ -63,4 +63,4 @@ Check each downloaded binary and archive with a pinned SHA-512, or SHA-384, or S
 
 ## UI/UX
 
-Before any UI, UX, visual, or user-facing text work (screens, CLI output, errors, logs, docs, MCP output), load ux-laws, ui-deslop, and perelandra-ui-ux. ux-laws and ui-deslop are controlled copies of the Dev Team shared library; do not edit them here.
+Before any UI, UX, visual, or user-facing text work (screens, CLI output, errors, logs, docs, MCP output), load ux-laws, ui-deslop, unslop, and perelandra-ui-ux. ux-laws, ui-deslop, and unslop are controlled copies of the Dev Team shared library; do not edit them here.
