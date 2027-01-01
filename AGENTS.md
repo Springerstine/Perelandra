@@ -60,3 +60,7 @@ P10-1 is the internal-drive write guard. The PCI allow-list may keep virtio-blk 
 BranchLore download is deferred. Do not add a BranchLore fetch path until a signed post-quantum BranchLore bundle lands.
 
 Check each downloaded binary and archive with a pinned SHA-512, or SHA-384, or SHA-3. Do not use SHA-256 alone.
+
+## UI/UX
+
+Before any UI, UX, visual, or user-facing text work (screens, CLI output, errors, logs, docs, MCP output), load ux-laws, ui-deslop, and perelandra-ui-ux. ux-laws and ui-deslop are controlled copies of the Dev Team shared library; do not edit them here.
