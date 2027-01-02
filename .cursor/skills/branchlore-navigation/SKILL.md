@@ -19,6 +19,7 @@ This repository does not install BranchLore. Use this skill only when the host a
 
 - Keep BranchLore state outside the repository.
 - Reuse the same BranchLore map without changes while it stays valid. Identical context costs less from the cache.
+- Never put a secret in a graph, a BranchLore map, or agent memory.
 - Do not index files that can hold secrets, such as `.env` files.
 - Cite paths and handles in a report. Do not paste large results.
 - If BranchLore is not available, use direct reads.

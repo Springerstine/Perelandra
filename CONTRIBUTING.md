@@ -45,7 +45,8 @@ Never weaken a test to make wrong behaviour pass. A test or grader fix must:
 
 - Give each pull request one focus.
 - Change one slice at a time. Merge each pull request before the next slice starts.
-- Do not put secrets in files or logs. Read secrets from environment variables or the OS keychain.
+- Do not put secrets in files or logs. Never put a secret in a graph, a BranchLore map, or agent memory.
+- Read secrets from environment variables or the OS keychain. Store signing and encryption keys only in the OS keychain.
 - Never force-push. Never rewrite history on a pushed branch.
 - Do not use rebase to update a pushed branch.
 - Do not use Copilot review or VS Code AI review.

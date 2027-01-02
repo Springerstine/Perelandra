@@ -46,12 +46,13 @@ The skills are in `.cursor/skills/`.
 
 Use `pq-security-check` for the full check.
 
-- Key exchange uses `X25519MLKEM768` with TLS 1.3.
+- Our servers and clients accept only TLS 1.3 with `X25519MLKEM768`. They have no classical fallback.
 - Sign with Ed25519 + ML-DSA-65.
 - Use AES-256-GCM or ChaCha20-Poly1305 for symmetric encryption. AES-256-GCM-SIV is allowed where the design chose it.
 - Use SHA-512, SHA-384, or SHA-3 for hashes. The existing SHA-256 pins in `boot/limine.lock` and `boot/ovmf.lock` are a known exception.
 - If a third-party service falls back to classical crypto, flag it to the owner. Do not hide it.
-- Never put a secret in a file or a log. Read secrets from environment variables or the OS keychain.
+- Never put a secret in a file or a log. Never put a secret in a graph, a BranchLore map, or agent memory.
+- Read secrets from environment variables or the OS keychain. Store signing and encryption keys only in the OS keychain.
 - When a security check fails or cannot run, fail closed.
 
 ## Storage

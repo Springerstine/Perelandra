@@ -13,7 +13,7 @@ The bootloader is [Limine](https://github.com/Limine-Bootloader/Limine) 12.11.1 
 | Rust | `1.100.0` in `rust-toolchain.toml` (stable, 2026-11-12). `rustc 1.100.0 (0ef1bc386 2026-11-09)` |
 | Target | `x86_64-unknown-none` |
 | Limine | 12.11.1, boot-protocol base revision 6. Hashes in `boot/limine.lock` |
-| QEMU | verified with `8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.18)`, sha256 `8a35ccba41582fc6c38b9df85fc9e35fa1d42f414d2d7d8090ee9b2f5e7c0854` |
+| QEMU | verified with `8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.18)`, sha256 `8a35ccba41582fc6c38b9df85fc9e35fa1d42f414d2d7d8090ee9b2f5e7c0854`. Informational only. `scripts/run.sh` does not enforce it. |
 | OVMF | verified with Ubuntu `ovmf 2024.02-2ubuntu0.10`, `/usr/share/ovmf/OVMF.fd`, sha256 `7104ea759145e347d036a48045c38a7c24fb8885b314a9366f61e5b682429186` |
 
 ## Build and run
