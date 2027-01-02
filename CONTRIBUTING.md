@@ -1,6 +1,6 @@
 # Contributing
 
-Read [README.md](README.md) before you change code. This file gives the local setup, the check commands, and the pull request rules.
+Read [README.md](README.md) before you change code. This file gives the local setup, the check commands, and the pull request rules. Agents must also follow [AGENTS.md](AGENTS.md).
 
 ## Local setup
 
@@ -8,89 +8,66 @@ Install these host tools:
 
 - `rustup`
 - `qemu-system-x86_64`
-- OVMF
+- OVMF (the file that `boot/ovmf.lock` pins)
 - `sfdisk`
 - `mkfs.fat`
 - `mtools` (`mmd`, `mcopy`)
 - `curl`
 - `python3`
+- `sha256sum`, `tar`, and `timeout`
 
-The tree pins Rust `1.100.0` in `rust-toolchain.toml`. The kernel target is `x86_64-unknown-none`.
+On Ubuntu, `bash .cursor/install-tools.sh` installs the system packages and the Rust toolchain. It needs `rustup`.
 
-Check the toolchain:
-
-```sh
-rustc --version
-```
-
-The output must show `rustc 1.100.0`.
+`rust-toolchain.toml` pins Rust `1.100.0`. The kernel target is `x86_64-unknown-none`. `rustc --version` must show `rustc 1.100.0`.
 
 ## Verification
 
-Run these commands from the repository root.
+Run these commands locally from the repository root. This repository does not use GitHub Actions.
 
-Check the runner map:
+| Command | Pass output |
+|---|---|
+| `python3 scripts/runner.py --test` | `ok: runner map` and exit 0 |
+| `./scripts/run.sh` | `ok: COM1 checks passed, runner ended (QEMU 33, grader decided)` |
+| `PERELANDRA_CPU=Skylake-Client ./scripts/run.sh` | `ok: COM1 checks passed, runner ended (QEMU 33, grader decided)` |
+| `PERELANDRA_CPU=qemu64 ./scripts/run.sh` | `ok: AVX2 refused (qemu64), runner fail` |
 
-```sh
-python3 scripts/runner.py --test
-```
+The `Skylake-Client` command forces TCG. The `qemu64` command is a negative boot. The guest must refuse AVX2 and QEMU must exit 35.
 
-A pass prints `ok: runner map`.
+Never weaken a test to make wrong behaviour pass. A test or grader fix must:
 
-Build and boot on QEMU:
-
-```sh
-./scripts/run.sh
-```
-
-Force the TCG Skylake-Client CPU:
-
-```sh
-PERELANDRA_CPU=Skylake-Client ./scripts/run.sh
-```
-
-A pass ends with `ok: COM1 checks passed, runner ended (QEMU 33, grader decided)`.
-
-Run the negative AVX2 boot:
-
-```sh
-PERELANDRA_CPU=qemu64 ./scripts/run.sh
-```
-
-A pass ends with `ok: AVX2 refused (qemu64), runner fail`. The guest must refuse AVX2. QEMU must exit 35.
-
-See [README.md](README.md) for host pins, QEMU arguments, and the COM1 log.
+- name the measurement bug
+- apply to every compared arm
+- keep gold answers unchanged
+- sit in its own commit
+- be disclosed in the pull request
 
 ## Pull requests
 
-- Keep each pull request small and focused.
-- Change one slice at a time.
-- Do not put secrets, tokens, or private keys in the tree.
-- Do not force-push.
-- Do not rewrite history on a pushed branch.
+- Give each pull request one focus.
+- Change one slice at a time. Merge each pull request before the next slice starts.
+- Do not put secrets in files or logs. Never put a secret in a graph, a BranchLore map, or agent memory.
+- Read secrets from environment variables or the OS keychain. Store signing and encryption keys only in the OS keychain.
+- Never force-push. Never rewrite history on a pushed branch.
 - Do not use rebase to update a pushed branch.
+- Do not use Copilot review or VS Code AI review.
 
-Name the change in the pull request title. Put the test commands and their output in the pull request body.
+Name the change in the pull request title. Put the tested commit SHA, the test commands, and their output in the pull request body.
 
 ## Future network and crypto code
 
-This tree has no network stack.
+This tree has no network stack. Any future network or crypto code must use:
 
-Any future network or crypto code must use post-quantum hybrid protection:
+- TLS 1.3 with `X25519MLKEM768` key exchange
+- Ed25519 + ML-DSA-65 signatures
+- AES-256-GCM or ChaCha20-Poly1305 for symmetric encryption, or AES-256-GCM-SIV where the design chose it
+- SHA-512, SHA-384, or SHA-3 for hashes
 
-- hybrid TLS 1.3 with `X25519MLKEM768`
-- hybrid ML-DSA signatures
-- AES-256-GCM or ChaCha20-Poly1305 for bulk encryption
+Do not add classical-only TLS, RSA, or unauthenticated encryption. Flag any third-party fallback to classical crypto.
 
-Do not add classical-only TLS, RSA, or unauthenticated encryption.
+`boot/limine.lock` and `boot/ovmf.lock` still pin SHA-256. Keep those checks until a change replaces them.
 
 ## Licensing
 
-Contributions are dual-licensed under Apache-2.0 OR MIT.
-
-The license texts are:
-
-- [LICENSE-APACHE](LICENSE-APACHE)
-- [LICENSE-MIT](LICENSE-MIT)
+Contributions are dual-licensed under Apache-2.0 OR MIT. See [LICENSE-APACHE](LICENSE-APACHE) and [LICENSE-MIT](LICENSE-MIT).
 
 By submitting a contribution, you agree that others may use it under those two licenses.
