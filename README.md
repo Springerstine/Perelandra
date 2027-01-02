@@ -1,6 +1,6 @@
 # Perelandra
 
-Perelandra is an AI-native x86-64 operating system written in Rust. This tree boots a `no_std` kernel with Limine on QEMU q35 + OVMF. The BSP loads its own GDT, IDT, and TSS, then its own 4-level page tables and a frame heap. COM1 (`0x3F8`) is the log, COM2 (`0x2F8`) is the QEMU-only 16550 a host bridge may use later, and the kernel draws one status line on the Limine framebuffer.
+Perelandra is an AI-native x86-64 operating system written in Rust. This tree boots a `no_std` kernel with Limine on QEMU q35 + OVMF. The BSP loads its own GDT, IDT, and TSS, then its own 4-level page tables and a frame heap. The kernel then starts a second CPU and runs a scheduler and a ring-3 test. COM1 (`0x3F8`) is the log, COM2 (`0x2F8`) is the QEMU-only 16550 a host bridge may use later, and the kernel draws one status line on the Limine framebuffer.
 
 The code is dual-licensed under MIT OR Apache-2.0. See [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE).
 
@@ -13,12 +13,12 @@ The bootloader is [Limine](https://github.com/Limine-Bootloader/Limine) 12.11.1 
 | Rust | `1.100.0` in `rust-toolchain.toml` (stable, 2026-11-12). `rustc 1.100.0 (0ef1bc386 2026-11-09)` |
 | Target | `x86_64-unknown-none` |
 | Limine | 12.11.1, boot-protocol base revision 6. Hashes in `boot/limine.lock` |
-| QEMU | verified with `8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.18)`, sha256 `8a35ccba41582fc6c38b9df85fc9e35fa1d42f414d2d7d8090ee9b2f5e7c0854` |
+| QEMU | verified with `8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.18)`, sha256 `8a35ccba41582fc6c38b9df85fc9e35fa1d42f414d2d7d8090ee9b2f5e7c0854`. Informational only. `scripts/run.sh` does not enforce it. |
 | OVMF | verified with Ubuntu `ovmf 2024.02-2ubuntu0.10`, `/usr/share/ovmf/OVMF.fd`, sha256 `7104ea759145e347d036a48045c38a7c24fb8885b314a9366f61e5b682429186` |
 
 ## Build and run
 
-Host tools: `rustup`, `qemu-system-x86_64`, OVMF, `sfdisk`, `mkfs.fat`, `mtools` (`mmd`, `mcopy`), `curl`.
+[CONTRIBUTING.md](CONTRIBUTING.md) lists the host tools and the test commands.
 
 ```sh
 ./scripts/run.sh
@@ -48,9 +48,9 @@ qemu-system-x86_64 -machine q35 -smp 2 -bios "$RUNDIR/OVMF.fd" \
 
 Firmware boot uses a USB disk (`qemu-xhci` and `usb-storage`) so this OVMF build, which has no virtio-blk driver, can read the ESP. The guest has no NIC.
 
-COM1 (ISA 0x3F8) and COM2 (ISA 0x2F8) are programmed only with `--features qemu`, and so is the write to port `0xF4`. That feature is the QEMU build. It does not close C-1, T-3, or R-13. `_start` runs `cli`, checks that IF is clear, and masks both 8259 controllers. There is no `sti`.
+COM1 (ISA 0x3F8) and COM2 (ISA 0x2F8) are programmed only with `--features qemu`, and so is the write to port `0xF4`. That feature is the QEMU build. It does not close C-1, T-3, or R-13. `kernel_main` runs `cli`, checks that IF is clear, and masks both 8259 controllers.
 
-The guest escapes COM1. The runner escapes both COM1 and COM2 again before the host terminal: printable ASCII passes through, `\` becomes `\\`, and any other byte becomes `\xHH`. A newline stays a newline. `build/com1.log` and `build/com2.log` each stop at 1 MiB. A passing run prints:
+The guest escapes COM1. The runner escapes COM1 and COM2 before the host terminal: printable ASCII passes through, `\` becomes `\\`, and any other byte becomes `\xHH`. A newline stays a newline. `build/com1.log` and `build/com2.log` each stop at 1 MiB. `build/com2.log` holds raw bytes. A passing run prints:
 
 ```text
 perelandra: hello from COM1
@@ -61,23 +61,34 @@ perelandra: gdt limit 39 cs 0x00000008 tr 0x00000018 tss limit 103 iopb 104 iopl
 perelandra: idt limit 4095
 perelandra: idt breakpoint handled 2
 perelandra: paging pg 1 pae 1 nx 1 wp 1 pge 1 wx ok cr3 <phys> guard <virt>
+perelandra: smep <n> smap <n>
 perelandra: w+x rejected
 perelandra: stack guards kernel <virt> df <virt> nmi <virt> mc <virt>
 perelandra: heap <virt> zero 0x00000000 write 0xc0ffee11 read 0xc0ffee11 free <virt> write 0x11eef00c read 0x11eef00c ok
 perelandra: stack overflow df 1
 perelandra: avx2 xsave 1 avx 1 avx2 1 osxsave 1 xcr0 0x00000007
+perelandra: xsave area <size> osfxsr 1 osxmmexcpt 1 mp 1 em 0 ts 0 fcw 0x0000037f mxcsr 0x00001f80
+perelandra: xsave save restore ok
 perelandra: mp cpus 2
 perelandra: cpu 0 lapic 0x........ bsp
 perelandra: cpu 1 lapic 0x........
 perelandra: pci dev <n> func <n> id 0x........:0x........ cmd 0x........ io 0 mem 0 bm 0 cleared
+perelandra: pci dev <n> func <n> id 0x........:0x........ cmd 0x........ io <n> mem <n> bm <n> allow
 perelandra: pci readback ok cleared <n>
 perelandra: limine framebuffer revision <n> hhdm <n> memmap <n>
 perelandra: kernel band "perelandra kernel band" <width>x<height>
 perelandra: band pixel 0x........ glyph 0x........ ok
+perelandra: avx2 xsave thread switch ok
+perelandra: utest cap invoke ok
+perelandra: utest b-5 gp 13
+perelandra: utest bad ptr fault
+perelandra: ring-3 SYS_CAP_INVOKE ok
+perelandra: B-5 ring-3 out #GP caught
+perelandra: #PF bad-pointer recovery ERR_FAULT
 perelandra: limine base revision 6
 ```
 
-COM2 receives only `perelandra: COM2 ready`. The kernel paints that same band text on the framebuffer. With `--features qemu`, a finished guest writes `0x10` to port `0xF4` and QEMU exits 33 (`(0x10 << 1) | 1`). A panic writes `0x11` and QEMU exits 35. `scripts/runner.py` maps 33 to "ended" (the COM1 checks are the grader) and 35 to failure. Any other status, including the 90-second timeout, is an error and is not a pass. `boot/limine.conf` sets `serial: yes` and `editor_enabled: no`.
+The kernel writes only `perelandra: COM2 ready` to COM2. Firmware output can come before it. The kernel paints that same band text on the framebuffer. With `--features qemu`, a finished guest writes `0x10` to port `0xF4` and QEMU exits 33 (`(0x10 << 1) | 1`). A failure or a panic writes `0x11` and QEMU exits 35. `scripts/runner.py` maps 33 to "ended" (the COM1 checks are the grader) and 35 to failure. Any other status, including the timeout (90 seconds by default, or `PERELANDRA_TIMEOUT`), is an error and is not a pass. `boot/limine.conf` sets `serial: yes` and `editor_enabled: no`.
 
 Without KVM the script uses `-accel tcg -cpu Skylake-Client` with the bits this TCG build rejects turned off (`pcid`, `x2apic`, `tsc-deadline`, `hle`, `invpcid`, `rtm`, `xsavec`), and `-m 512M`. A boot with `-cpu qemu64,+xsave,+avx,+avx2` did not finish. Where it stops, and the cause, are unknown. `-cpu host` already exposes AVX2. `PERELANDRA_CPU=qemu64` and `PERELANDRA_CPU=SandyBridge` are negative boots: the guest refuses AVX2 and QEMU exits 35.
 
@@ -89,7 +100,7 @@ boot/limine.conf Limine menu (serial on, editor off)
 boot/limine.lock pinned bootloader URL and hashes
 boot/ovmf.lock   pinned OVMF sha256
 scripts/run.sh   fetch, build, image, QEMU
-scripts/runner.py  isa-debug-exit map: 33 ended, 35 fail, else error
+scripts/runner.py  isa-debug-exit map (33 ended, 35 fail, else error) and COM1 marker checks
 scripts/serial_text.py  host escape for COM1 and COM2
 ```
 
