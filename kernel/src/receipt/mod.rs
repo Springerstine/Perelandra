@@ -35,12 +35,36 @@ impl CapReceipt {
     }
 }
 
-/// Build a receipt for a completed action. Fail closed until W3-C lands.
+/// Build a receipt for a completed action.
 pub fn issue(
-    _slot: u32,
-    _rights: u32,
-    _generation: u32,
-    _audit_hash: [u8; DIGEST_LEN],
+    slot: u32,
+    rights: u32,
+    generation: u32,
+    audit_hash: [u8; DIGEST_LEN],
 ) -> Result<CapReceipt, &'static str> {
-    Err("receipt not implemented")
+    if generation == 0 {
+        return Err("receipt generation rejected");
+    }
+    if rights == 0 {
+        return Err("receipt rights rejected");
+    }
+    let mut zero = true;
+    let mut i = 0;
+    while i < DIGEST_LEN {
+        if audit_hash[i] != 0 {
+            zero = false;
+            break;
+        }
+        i += 1;
+    }
+    if zero {
+        return Err("receipt audit hash missing");
+    }
+    Ok(CapReceipt {
+        slot,
+        rights,
+        generation,
+        reserved: 0,
+        audit_hash,
+    })
 }
