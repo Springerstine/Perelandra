@@ -9,9 +9,8 @@
 //! executable, never both. The user stack sits above an unmapped guard
 //! page.
 //!
-//! `kernel_main` does not call this module. Wave 2 fills the bodies. Do
-//! not edit `kernel/src/paging.rs` from a Wave 2 worker; paging exports
-//! stay frozen unless the contract commit listed a declaration.
+//! Boot uses this module from the ring-3 harness. Do not edit
+//! `kernel/src/paging.rs` from this worker; paging exports stay frozen.
 //!
 //! `UserSpace` is not `Copy` or `Clone`: [`Drop`] reclaims owned frames,
 //! and a bitwise copy would double-free.
@@ -64,7 +63,7 @@ pub const USER_STACK_TOP: u64 = USER_HALF_MAX - PAGE + 1;
 /// frame-allocator lock. See [`crate::sched`] lock order.
 pub const LOCK_RANK_ADDRESS_SPACE: u8 = 3;
 
-/// Frame-allocator lock rank. Innermost of the Wave 2 spinlocks.
+/// Frame-allocator lock rank. Innermost of the SMP spinlocks.
 pub const LOCK_RANK_FRAME_ALLOCATOR: u8 = 4;
 
 const ADDR: u64 = 0x000f_ffff_ffff_f000;
@@ -73,6 +72,9 @@ const PS: u64 = 1 << 7;
 const TABLE: u64 = PRESENT | WRITE | USER;
 /// Guard page that [`UserSpace::map_stack`] always leaves unmapped.
 const STACK_GUARD: u64 = USER_STACK_TOP - USER_STACK_BYTES - PAGE;
+
+/// Stack pages mapped by [`UserSpace::map_stack`].
+const STACK_PAGES: usize = (USER_STACK_BYTES / PAGE) as usize;
 
 /// Frames this module owns after `heap::alloc`. `heap::free` is private, so
 /// reclaimed frames stay on this list and are handed out again. Zero is the
@@ -117,6 +119,31 @@ fn irq_restore(flags: u64) {
     }
 }
 
+fn rflags() -> u64 {
+    let flags: u64;
+    unsafe {
+        core::arch::asm!(
+            "pushfq",
+            "pop {flags}",
+            flags = out(reg) flags,
+            options(nomem, preserves_flags),
+        );
+    }
+    flags
+}
+
+fn irq_enable() {
+    unsafe {
+        core::arch::asm!("sti", options(nomem, nostack, preserves_flags));
+    }
+}
+
+fn irq_disable() {
+    unsafe {
+        core::arch::asm!("cli", options(nomem, nostack, preserves_flags));
+    }
+}
+
 fn spin_lock(lock: &AtomicBool) -> SpinGuard<'_> {
     let flags = irq_save();
     while lock
@@ -128,8 +155,21 @@ fn spin_lock(lock: &AtomicBool) -> SpinGuard<'_> {
     SpinGuard { lock, flags }
 }
 
+/// Spin on [`AS_LOCK`] with IF=1 so a remote shootdown IPI is not lost.
 fn lock_address_space() -> SpinGuard<'static> {
-    spin_lock(&AS_LOCK)
+    let flags = rflags();
+    irq_enable();
+    while AS_LOCK
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+    irq_disable();
+    SpinGuard {
+        lock: &AS_LOCK,
+        flags,
+    }
 }
 
 fn lock_frames() -> SpinGuard<'static> {
@@ -226,57 +266,92 @@ impl UserSpace {
     }
 
     /// Unmap one user page. Shootdown is the scheduler IPI hook.
+    ///
+    /// Drops [`AS_LOCK`] before the shootdown wait. A timeout never
+    /// reclaims the frame (P15R2-1 / DA-PER15-10).
     pub fn unmap_page(&mut self, virt: u64) -> Result<(), &'static str> {
-        let _as = lock_address_space();
-        if !self.is_live() {
-            return Err("user space is not live");
-        }
-        if !user_page_ok(virt) || virt == 0 {
-            return Err("user page");
-        }
-        let hhdm = hhdm()?;
-        let leaf = walk_leaf(self.pml4, virt, hhdm)?.ok_or("user page is unmapped")?;
-        let entry = read_entry(leaf, hhdm);
-        if entry & PRESENT == 0 {
-            return Err("user page is unmapped");
-        }
-        if entry & USER == 0 {
-            return Err("user leaf missing USER");
-        }
-        write_entry(leaf, hhdm, 0);
-        invlpg(virt);
-        shootdown_page(self.cr3, virt)?;
-        reclaim_frame(entry & ADDR, hhdm);
-        Ok(())
+        let (cr3, phys, hhdm) = {
+            let _as = lock_address_space();
+            if !self.is_live() {
+                return Err("user space is not live");
+            }
+            if !user_page_ok(virt) || virt == 0 {
+                return Err("user page");
+            }
+            let hhdm = hhdm()?;
+            let leaf = walk_leaf(self.pml4, virt, hhdm)?.ok_or("user page is unmapped")?;
+            let entry = read_entry(leaf, hhdm);
+            if entry & PRESENT == 0 {
+                return Err("user page is unmapped");
+            }
+            if entry & USER == 0 {
+                return Err("user leaf missing USER");
+            }
+            write_entry(leaf, hhdm, 0);
+            invlpg(virt);
+            (self.cr3, entry & ADDR, hhdm)
+        };
+        shootdown_then_reclaim(cr3, virt, phys, hhdm)
     }
 
     /// Map a guarded user stack. The guard page stays unmapped.
+    ///
+    /// A failed map rolls back every page already installed (DA-PER15-8).
+    /// Shootdown runs after [`AS_LOCK`] is dropped.
     pub fn map_stack(&mut self) -> Result<u64, &'static str> {
-        let _as = lock_address_space();
-        if !self.is_live() {
-            return Err("user space is not live");
-        }
-        if self.stack_top != 0 {
-            return Err("user stack already mapped");
-        }
-        let hhdm = hhdm()?;
-        let bottom = USER_STACK_TOP - USER_STACK_BYTES;
-        let mut page = bottom;
-        while page < USER_STACK_TOP {
-            let frame = alloc_frame(hhdm)?;
-            if let Err(err) = self.map_page_locked(page, frame - hhdm, UserProt::ReadWrite) {
-                reclaim_frame(frame - hhdm, hhdm);
-                self.unmap_stack_locked(bottom, page, hhdm);
-                return Err(err);
+        let mut cleared = [(0u64, 0u64); STACK_PAGES];
+        let mut cleared_len = 0usize;
+        let fail = {
+            let _as = lock_address_space();
+            if !self.is_live() {
+                return Err("user space is not live");
             }
-            page = page.wrapping_add(PAGE);
+            if self.stack_top != 0 {
+                return Err("user stack already mapped");
+            }
+            let hhdm = hhdm()?;
+            let bottom = USER_STACK_TOP - USER_STACK_BYTES;
+            let mut page = bottom;
+            let mut err: Option<&'static str> = None;
+            while page < USER_STACK_TOP {
+                let frame = match alloc_frame(hhdm) {
+                    Ok(frame) => frame,
+                    Err(e) => {
+                        err = Some(e);
+                        break;
+                    }
+                };
+                if let Err(e) = self.map_page_locked(page, frame - hhdm, UserProt::ReadWrite) {
+                    reclaim_frame(frame - hhdm, hhdm);
+                    err = Some(e);
+                    break;
+                }
+                page = page.wrapping_add(PAGE);
+            }
+            if err.is_none() {
+                match walk_leaf(self.pml4, STACK_GUARD, hhdm) {
+                    Ok(None) => {}
+                    Ok(Some(_)) => err = Some("stack guard is mapped"),
+                    Err(e) => err = Some(e),
+                }
+            }
+            if let Some(e) = err {
+                cleared_len = self.clear_stack_locked(bottom, USER_STACK_TOP, hhdm, &mut cleared);
+                Some((e, hhdm, self.cr3))
+            } else {
+                self.stack_top = USER_STACK_TOP;
+                self.stack_guard = STACK_GUARD;
+                None
+            }
+        };
+        if let Some((err, hhdm, cr3)) = fail {
+            let mut i = 0usize;
+            while i < cleared_len {
+                let _ = shootdown_then_reclaim(cr3, cleared[i].0, cleared[i].1, hhdm);
+                i += 1;
+            }
+            return Err(err);
         }
-        if walk_leaf(self.pml4, STACK_GUARD, hhdm)?.is_some() {
-            self.unmap_stack_locked(bottom, USER_STACK_TOP, hhdm);
-            return Err("stack guard is mapped");
-        }
-        self.stack_top = USER_STACK_TOP;
-        self.stack_guard = STACK_GUARD;
         Ok(USER_STACK_TOP)
     }
 
@@ -329,20 +404,30 @@ impl UserSpace {
         Ok(())
     }
 
-    fn unmap_stack_locked(&mut self, start: u64, end: u64, hhdm: u64) {
+    /// Clear `[start, end)` stack leaves under [`AS_LOCK`]. Records
+    /// `(virt, phys)` so the caller can shoot down after dropping the lock.
+    fn clear_stack_locked(
+        &mut self,
+        start: u64,
+        end: u64,
+        hhdm: u64,
+        out: &mut [(u64, u64); STACK_PAGES],
+    ) -> usize {
         let mut page = start;
-        while page < end {
+        let mut n = 0usize;
+        while page < end && n < STACK_PAGES {
             if let Ok(Some(leaf)) = walk_leaf(self.pml4, page, hhdm) {
                 let entry = read_entry(leaf, hhdm);
                 if entry & PRESENT != 0 {
                     write_entry(leaf, hhdm, 0);
                     invlpg(page);
-                    let _ = shootdown_page(self.cr3, page);
-                    reclaim_frame(entry & ADDR, hhdm);
+                    out[n] = (page, entry & ADDR);
+                    n += 1;
                 }
             }
             page = page.wrapping_add(PAGE);
         }
+        n
     }
 
     fn teardown(&mut self) {
@@ -358,15 +443,19 @@ impl UserSpace {
             self.clear();
             return;
         };
-        reclaim_user_half(self.pml4, hhdm, self.cr3);
-        reclaim_frame(self.cr3, hhdm);
+        let timed_out = reclaim_user_half(self.pml4, hhdm, self.cr3);
+        if timed_out {
+            quarantine_frame(self.cr3);
+        } else {
+            reclaim_frame(self.cr3, hhdm);
+        }
         self.clear();
     }
 
     /// Zero the handle without assigning `Self::empty()`.
     ///
-    /// `*self = Self::empty()` drops the live `UserSpace` again. `Drop`
-    /// already holds `AS_LOCK`, so that recursive drop spins forever.
+    /// `*self = Self::empty()` drops the live `UserSpace` again and would
+    /// recurse through [`Drop`].
     fn clear(&mut self) {
         self.cr3 = 0;
         self.pml4 = 0;
@@ -378,7 +467,6 @@ impl UserSpace {
 
 impl Drop for UserSpace {
     fn drop(&mut self) {
-        let _as = lock_address_space();
         self.teardown();
     }
 }
@@ -501,61 +589,122 @@ fn shootdown_page(cr3: u64, virt: u64) -> Result<(), &'static str> {
     })
 }
 
-fn reclaim_user_half(pml4: u64, hhdm: u64, cr3: u64) {
+/// Never recycle a frame whose shootdown timed out (P15R2-1 / DA-PER15-10).
+fn quarantine_frame(_phys: u64) {}
+
+fn shootdown_then_reclaim(
+    cr3: u64,
+    virt: u64,
+    phys: u64,
+    hhdm: u64,
+) -> Result<(), &'static str> {
+    match shootdown_page(cr3, virt) {
+        Ok(()) => {
+            reclaim_frame(phys, hhdm);
+            Ok(())
+        }
+        Err(err) => {
+            quarantine_frame(phys);
+            Err(err)
+        }
+    }
+}
+
+fn reclaim_or_quarantine(phys: u64, hhdm: u64, timed_out: bool) {
+    if timed_out {
+        quarantine_frame(phys);
+    } else {
+        reclaim_frame(phys, hhdm);
+    }
+}
+
+fn reclaim_user_half(pml4: u64, hhdm: u64, cr3: u64) -> bool {
+    let mut timed_out = false;
     let mut i4 = 0;
     while i4 < PML4_USER_END {
-        let e4 = read_table(pml4, i4);
-        write_table(pml4, i4, 0);
+        let e4 = {
+            let _as = lock_address_space();
+            let e4 = read_table(pml4, i4);
+            write_table(pml4, i4, 0);
+            e4
+        };
         if e4 & PRESENT != 0 && e4 & PS == 0 {
             let pdpt = (e4 & ADDR).wrapping_add(hhdm);
-            reclaim_pdpt(pdpt, hhdm, cr3, (i4 as u64) << 39);
-            reclaim_frame(e4 & ADDR, hhdm);
+            timed_out |= reclaim_pdpt(pdpt, hhdm, cr3, (i4 as u64) << 39);
+            reclaim_or_quarantine(e4 & ADDR, hhdm, timed_out);
         }
         i4 += 1;
     }
+    timed_out
 }
 
-fn reclaim_pdpt(pdpt: u64, hhdm: u64, cr3: u64, base: u64) {
+fn reclaim_pdpt(pdpt: u64, hhdm: u64, cr3: u64, base: u64) -> bool {
+    let mut timed_out = false;
     let mut i3 = 0;
     while i3 < 512 {
-        let e3 = read_table(pdpt, i3);
-        write_table(pdpt, i3, 0);
+        let e3 = {
+            let _as = lock_address_space();
+            let e3 = read_table(pdpt, i3);
+            write_table(pdpt, i3, 0);
+            e3
+        };
         if e3 & PRESENT != 0 && e3 & PS == 0 {
             let pd = (e3 & ADDR).wrapping_add(hhdm);
-            reclaim_pd(pd, hhdm, cr3, base | ((i3 as u64) << 30));
-            reclaim_frame(e3 & ADDR, hhdm);
+            timed_out |= reclaim_pd(pd, hhdm, cr3, base | ((i3 as u64) << 30));
+            reclaim_or_quarantine(e3 & ADDR, hhdm, timed_out);
         }
         i3 += 1;
     }
+    timed_out
 }
 
-fn reclaim_pd(pd: u64, hhdm: u64, cr3: u64, base: u64) {
+fn reclaim_pd(pd: u64, hhdm: u64, cr3: u64, base: u64) -> bool {
+    let mut timed_out = false;
     let mut i2 = 0;
     while i2 < 512 {
-        let e2 = read_table(pd, i2);
-        write_table(pd, i2, 0);
+        let e2 = {
+            let _as = lock_address_space();
+            let e2 = read_table(pd, i2);
+            write_table(pd, i2, 0);
+            e2
+        };
         if e2 & PRESENT != 0 && e2 & PS == 0 {
             let pt = (e2 & ADDR).wrapping_add(hhdm);
-            reclaim_pt(pt, hhdm, cr3, base | ((i2 as u64) << 21));
-            reclaim_frame(e2 & ADDR, hhdm);
+            timed_out |= reclaim_pt(pt, hhdm, cr3, base | ((i2 as u64) << 21));
+            reclaim_or_quarantine(e2 & ADDR, hhdm, timed_out);
         }
         i2 += 1;
     }
+    timed_out
 }
 
-fn reclaim_pt(pt: u64, hhdm: u64, cr3: u64, base: u64) {
+fn reclaim_pt(pt: u64, hhdm: u64, cr3: u64, base: u64) -> bool {
+    let mut timed_out = false;
     let mut i1 = 0;
     while i1 < 512 {
-        let e1 = read_table(pt, i1);
-        write_table(pt, i1, 0);
-        if e1 & PRESENT != 0 {
+        let (present, phys, virt) = {
+            let _as = lock_address_space();
+            let e1 = read_table(pt, i1);
+            write_table(pt, i1, 0);
             let virt = base | ((i1 as u64) << 12);
-            invlpg(virt);
-            let _ = shootdown_page(cr3, virt);
-            reclaim_frame(e1 & ADDR, hhdm);
+            if e1 & PRESENT != 0 {
+                invlpg(virt);
+                (true, e1 & ADDR, virt)
+            } else {
+                (false, 0, virt)
+            }
+        };
+        if present {
+            if timed_out {
+                let _ = shootdown_page(cr3, virt);
+                quarantine_frame(phys);
+            } else if shootdown_then_reclaim(cr3, virt, phys, hhdm).is_err() {
+                timed_out = true;
+            }
         }
         i1 += 1;
     }
+    timed_out
 }
 
 fn ensure_leaf(pml4: u64, virt: u64, hhdm: u64) -> Result<u64, &'static str> {
@@ -667,8 +816,8 @@ fn load_cr3(cr3: u64) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Keep the Wave 2 entry points in the release image. `kernel_main` does
-/// not call them.
+/// Keep the user-space entry points in the release image. The ring-3
+/// harness calls create, map, and switch.
 #[used]
 static KEEP_CREATE: fn(u64) -> Result<UserSpace, &'static str> = UserSpace::create;
 #[used]
