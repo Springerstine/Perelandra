@@ -9,7 +9,7 @@ description = "Perelandra ring-0 kernel (x86_64, no_std)"
 [features]
 # QEMU q35 only. Turns on ISA COM1 (0x3F8), ISA COM2 (0x2F8), and the
 # isa-debug-exit write at 0xF4. A real-PC build leaves this off.
-# Leaving it off does not close C-1, T-3, or R-13.
+# It also turns on the virtio-blk driver and the boot tests.
 qemu = []
 
 # Wave 0 contract modules, declared from kernel/src/main.rs:

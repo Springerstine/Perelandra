@@ -2,8 +2,7 @@
 
 //! Ring-3 and syscall core.
 //!
-//! User mode is not entered from `kernel_main` in this commit. This module
-//! installs the capability table, and each CPU later loads a 7-entry GDT
+//! This module installs the capability table, and each CPU later loads a 7-entry GDT
 //! plus `syscall` MSRs. `swapgs` reaches a per-CPU scratch in
 //! `IA32_KERNEL_GS_BASE`.
 //!
@@ -12,7 +11,7 @@
 //! takes a [`crate::cap::CapHandle`]. There is no ambient path, no user
 //! port I/O, and IOPL stays 0.
 //!
-//! Copy helpers are the only kernel access to user memory (T-09). SMEP
+//! Copy helpers are the only kernel access to user memory. SMEP
 //! and SMAP are enabled from paging / per-CPU bring-up when CPUID
 //! advertises them.
 
@@ -44,6 +43,8 @@ pub const SYS_SET_TLS: u64 = 6;
 pub const SYS_MMAP: u64 = 7;
 pub const SYS_MUNMAP: u64 = 8;
 pub const SYS_CLOCK_GETTIME: u64 = 9;
+pub const SYS_BROKER: u64 = 10;
+pub const SYS_YIELD: u64 = 11;
 
 pub const CLOCK_MONOTONIC: u64 = 1;
 
@@ -150,7 +151,8 @@ syscall_entry:
     pop r8
     pop r9
     pop rcx
-    add rsp, 8
+    pop r11
+    mov gs:[8], r11
     pop r11
     push r8
     mov r8, 0x00007fffffffffff
@@ -277,7 +279,7 @@ pub fn set_kernel_rsp(index: usize, kernel_rsp: u64) {
 /// Kernel `IA32_GS_BASE` is 0. Scratch lives in `IA32_KERNEL_GS_BASE`.
 /// A timer switch from ring 3 into `thread_trampoline` can leave the
 /// kernel scratch in `GS_BASE`; `sysretq` does not `swapgs`.
-fn enforce_kernel_gs(index: usize) {
+pub fn enforce_kernel_gs(index: usize) {
     wrmsr(IA32_GS_BASE, 0);
     wrmsr(IA32_KERNEL_GS_BASE, scratch_ptr(index));
 }
@@ -384,15 +386,36 @@ pub fn dispatch(frame: &mut SyscallFrame) -> Result<(), &'static str> {
                 }
                 crate::utest::on_thread_exit();
             }
+            if crate::sched::this_thread().is_some() {
+                crate::sched::exit_current(crate::sched::Stop::Exit(frame.rdi));
+            }
             ERR_NOSYS
         }
-        SYS_THREAD_CREATE | SYS_FUTEX_WAIT | SYS_FUTEX_WAKE | SYS_SET_TLS | SYS_MMAP
-        | SYS_MUNMAP => ERR_NOSYS,
+        SYS_YIELD => match crate::sched::yield_current() {
+            Ok(()) => 0,
+            Err(_) => ERR_NOSYS,
+        },
+        SYS_BROKER => match pack_handle(frame) {
+            Ok(handle) => crate::broker::syscall(handle, frame.rdx, frame.r10, frame.r8, frame.r9),
+            Err(err) => err,
+        },
+        SYS_MUNMAP => match pack_handle(frame) {
+            Ok(handle) => crate::agent::sys_munmap(handle, frame.rdx, frame.r10),
+            Err(err) => err,
+        },
+        SYS_THREAD_CREATE => match pack_handle(frame) {
+            Ok(handle) => crate::agent::sys_thread_create(handle, frame.rdx, frame.r10),
+            Err(err) => err,
+        },
+        SYS_FUTEX_WAIT | SYS_FUTEX_WAKE | SYS_SET_TLS | SYS_MMAP => ERR_NOSYS,
         SYS_CLOCK_GETTIME => {
             if frame.rdi != CLOCK_MONOTONIC {
                 ERR_INVAL
             } else {
-                let ts = [0u8; 16];
+                let mut ts = [0u8; 16];
+                let ms = crate::clock::now_ms().unwrap_or(0);
+                ts[..8].copy_from_slice(&(ms / 1000).to_le_bytes());
+                ts[8..].copy_from_slice(&((ms % 1000) * 1_000_000).to_le_bytes());
                 match unsafe { crate::uaccess::copy_to_user(frame.rsi, ts.as_ptr(), 16) } {
                     Ok(()) => 0,
                     Err(_) => ERR_FAULT,
@@ -410,12 +433,18 @@ extern "C" fn syscall_dispatch_entry(frame: *mut SyscallFrame) {
     if frame.is_null() {
         return;
     }
+    // Keyboard input is read before any agent call runs.
+    if crate::sched::this_thread().is_some() {
+        crate::input::poll();
+        crate::sched::check_killed();
+    }
     unsafe {
         let _ = dispatch(&mut *frame);
     }
+    crate::sched::check_killed();
 }
 
-/// Enter ring 3 with `sysretq`. Not called from `kernel_main` in this commit.
+/// Enter ring 3 with `sysretq`.
 pub fn enter_user(thread: &UserThread) -> Result<(), &'static str> {
     if !is_ready() {
         return Err("ring-3 entry is not installed");

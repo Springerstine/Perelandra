@@ -2,16 +2,14 @@
 
 //! Fault-safe user copy.
 //!
-//! Copy-in/copy-out is the only kernel access to user memory (T-09). A
+//! Copy-in/copy-out is the only kernel access to user memory. A
 //! bad user pointer must not panic the kernel. The recovery table names
 //! the instruction pointer of each live copy. A #PF (vector 14) or #GP
 //! (vector 13) whose RIP hits a live slot rewrites the resume path so
 //! the copy returns [`ERR_FAULT`]. Any other fault stays fatal.
 //!
-//! `kernel_main` does not call this module. IDT wiring of [`recover_fault`]
-//! is an orchestrator integration request; Wave 2 workers must not edit
-//! `kernel/src/idt.rs`. Syscall dispatch must switch to these helpers;
-//! that wiring is the same class of request for `kernel/src/syscall/mod.rs`.
+//! `kernel_main` calls [`init`]. The IDT handler calls [`recover_fault`].
+//! Syscall dispatch copies through these helpers.
 
 #![allow(dead_code)]
 
@@ -25,7 +23,7 @@ pub const VECTOR_GP: u8 = 13;
 /// #PF. An unmapped or protected user page raises this.
 pub const VECTOR_PF: u8 = 14;
 
-/// Frozen recovery-table size. One slot per CPU is enough for month 1
+/// Frozen recovery-table size. One slot per CPU is enough
 /// because a copy runs with the recovery slot installed on that CPU.
 pub const RECOVERY_SLOTS: usize = crate::cpu::MAX_CPUS;
 
@@ -162,6 +160,7 @@ fn stac() {
 fn clac() {
     if smap_on() {
         unsafe {
+            // CLAC writes AC. Do not claim preserves_flags (P15R2-3).
             core::arch::asm!("clac", options(nomem, nostack));
         }
     }
@@ -291,6 +290,19 @@ fn irq_restore(flags: u64) {
     }
 }
 
+struct CopySession {
+    cpu: usize,
+    flags: u64,
+}
+
+impl Drop for CopySession {
+    fn drop(&mut self) {
+        clac();
+        let _ = disarm(self.cpu);
+        irq_restore(self.flags);
+    }
+}
+
 fn copy_user(dst: *mut u8, src: *const u8, user: u64, len: usize) -> Result<(), u64> {
     if !syscall::user_range_ok(user, len as u64) {
         return Err(ERR_FAULT);
@@ -306,19 +318,20 @@ fn copy_user(dst: *mut u8, src: *const u8, user: u64, len: usize) -> Result<(), 
             return Err(ERR_FAULT);
         }
     }
-    let cpu = this_cpu();
+    // P15R2-3: pin the CPU after IRQs are closed so this_cpu() cannot race
+    // a migration between the index read and the recovery-slot arm.
     let flags = irq_save();
+    let cpu = this_cpu();
     if arm(cpu, copy_start_rip(), copy_end_rip(), copy_recover_rip()).is_err() {
         irq_restore(flags);
         return Err(ERR_FAULT);
     }
+    let session = CopySession { cpu, flags };
     stac();
     compiler_fence(Ordering::SeqCst);
     let status = unsafe { uaccess_copy_bytes(dst, src, len) };
     compiler_fence(Ordering::SeqCst);
-    clac();
-    let _ = disarm(cpu);
-    irq_restore(flags);
+    drop(session);
     if status == 0 {
         Ok(())
     } else {
@@ -344,8 +357,7 @@ pub unsafe fn copy_to_user(user_dst: u64, src: *const u8, len: usize) -> Result<
     copy_user(user_dst as *mut u8, src, user_dst, len)
 }
 
-/// Keep the Wave 2 entry points in the release image. `kernel_main` does
-/// not call them.
+/// Keep the copy-recovery entry points in the release image.
 #[used]
 static KEEP_INIT: fn() -> Result<(), &'static str> = init;
 #[used]

@@ -52,9 +52,9 @@ const IST_STACK_PAGES: usize = (IST_STACK_BYTES / PAGE) as usize;
 const TIMER_INIT_COUNT: u32 = 0x0010_0000;
 
 const _: () = assert!(STACK_GUARD_BYTES == PAGE);
-const _: () = assert!(KERNEL_STACK_BYTES == 16 * 1024);
+const _: () = assert!(KERNEL_STACK_BYTES == 64 * 1024);
 const _: () = assert!(IST_STACK_BYTES == 4096);
-const _: () = assert!(KERNEL_STACK_PAGES == 4);
+const _: () = assert!(KERNEL_STACK_PAGES == 16);
 const _: () = assert!(IST_STACK_PAGES == 1);
 
 #[repr(C, packed)]
@@ -112,7 +112,7 @@ struct StackBlock {
 }
 
 #[repr(C, align(4096))]
-struct KernelStackPages([u8; 5 * 4096]);
+struct KernelStackPages([u8; (KERNEL_STACK_PAGES + 1) * 4096]);
 
 #[repr(C, align(4096))]
 struct IstStackPages([u8; 2 * 4096]);
@@ -122,7 +122,7 @@ static mut TSS: [TssBlock; MAX_CPUS] = [const { TssBlock([0; TSS_BYTES]) }; MAX_
 static mut IDT: [IdtTable; MAX_CPUS] = [const { IdtTable([IdtEntry::empty(); IDT_LEN]) }; MAX_CPUS];
 static mut STACKS: [StackBlock; MAX_CPUS] = [const {
     StackBlock {
-        kernel: KernelStackPages([0; 5 * 4096]),
+        kernel: KernelStackPages([0; (KERNEL_STACK_PAGES + 1) * 4096]),
         df: IstStackPages([0; 2 * 4096]),
         nmi: IstStackPages([0; 2 * 4096]),
         mc: IstStackPages([0; 2 * 4096]),

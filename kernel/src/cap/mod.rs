@@ -3,8 +3,8 @@
 //! Capability table.
 //!
 //! A handle is a per-process slot index plus a generation. User mode never
-//! sees an object pointer (security §4, T-10). Month-1 revocation is a
-//! 64-bit epoch (TL ruling c). The derivation tree waits until a process
+//! sees an object pointer. Revocation is a 64-bit epoch. The derivation
+//! tree waits until a process
 //! gets the grant right.
 //!
 //! Lookup fails closed: empty slot, stale generation, old epoch, or a
@@ -26,7 +26,7 @@ pub const RIGHT_NET_SEND: u32 = 1 << 5;
 const RIGHT_ALL: u32 =
     RIGHT_READ | RIGHT_WRITE | RIGHT_DELETE | RIGHT_EXEC | RIGHT_GRANT | RIGHT_NET_SEND;
 
-/// Month-1 AI domain epoch. Bumped by the kill switch and by revoke-all.
+/// AI domain epoch. Bumped by the kill switch and by revoke-all.
 pub type Epoch = u64;
 
 /// Unforgeable handle: slot index and generation. Not a kernel pointer.
@@ -95,28 +95,35 @@ static INSTALLED: AtomicBool = AtomicBool::new(false);
 static LOCK: AtomicBool = AtomicBool::new(false);
 static mut TABLE: CapTable = CapTable::empty();
 
-struct Guard;
+struct Guard(u64);
 
 impl Drop for Guard {
     fn drop(&mut self) {
         LOCK.store(false, Ordering::Release);
+        crate::sync::irq_restore(self.0);
     }
 }
 
 fn lock() -> Guard {
+    let flags = crate::sync::irq_save();
     while LOCK
         .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
         .is_err()
     {
-        core::hint::spin_loop();
+        crate::sync::spin_wait();
     }
-    Guard
+    Guard(flags)
+}
+
+/// Epoch of the installed table. Zero before install.
+pub fn installed_epoch() -> Epoch {
+    let _guard = lock();
+    table_ref().epoch
 }
 
 fn table_mut() -> &'static mut CapTable {
     // SAFETY: the caller holds [`LOCK`]. The table lives for the life of
-    // the kernel. Ring 3 is not entered, so no other CPU races this yet;
-    // the lock is the month-1 SMP rule for the capability table.
+    // the kernel. The lock serializes access from every CPU.
     unsafe { &mut *(&raw mut TABLE) }
 }
 
@@ -259,7 +266,7 @@ pub fn revoke(table: &mut CapTable, handle: CapHandle) -> Result<(), &'static st
 }
 
 /// Derive a cap with the same rights or fewer. Requires [`RIGHT_GRANT`].
-/// Month 1 still has no derivation tree; this only mints a sibling slot.
+/// The kernel has no derivation tree; this only mints a sibling slot.
 pub fn derive(
     table: &mut CapTable,
     handle: CapHandle,

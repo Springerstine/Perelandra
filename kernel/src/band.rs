@@ -8,6 +8,8 @@ use crate::limine_req::Framebuffer;
 use crate::uart::{com1_dec, com1_hex_u32, com1_log};
 
 pub const TEXT: &str = "perelandra kernel band";
+/// Shown after the kill switch trips.
+pub const KILLED_TEXT: &str = "perelandra agent stopped";
 
 const MARGIN: u64 = 8;
 const SCALE: u64 = 2;
@@ -21,6 +23,14 @@ const FG_G: u8 = 0xf7;
 const FG_B: u8 = 0xfb;
 
 pub fn draw() -> Result<(), &'static str> {
+    draw_text(TEXT)
+}
+
+pub fn draw_killed() -> Result<(), &'static str> {
+    draw_text(KILLED_TEXT)
+}
+
+fn draw_text(text: &str) -> Result<(), &'static str> {
     let fb = crate::limine_req::framebuffer()?;
     if fb.bpp != 32 {
         return Err("framebuffer bpp is not 32");
@@ -50,7 +60,7 @@ pub fn draw() -> Result<(), &'static str> {
     let bg = pack(&fb, BG_R, BG_G, BG_B);
     let fg = pack(&fb, FG_R, FG_G, FG_B);
     fill_band(&fb, bg);
-    paint_text(&fb, fg);
+    paint_text(&fb, fg, text);
 
     let pixel = read_pixel(&fb, 1, 1).ok_or("band pixel read out of range")?;
     // First ink of 'p': glyph row 2, column 1, scaled by 2, plus the margin.
@@ -66,7 +76,7 @@ pub fn draw() -> Result<(), &'static str> {
     }
 
     com1_log("perelandra: kernel band \"");
-    com1_log(TEXT);
+    com1_log(text);
     com1_log("\" ");
     com1_dec(fb.width);
     com1_log("x");
@@ -88,9 +98,9 @@ fn fill_band(fb: &Framebuffer, color: u32) {
     }
 }
 
-fn paint_text(fb: &Framebuffer, color: u32) {
+fn paint_text(fb: &Framebuffer, color: u32, text: &str) {
     let mut x = MARGIN;
-    for byte in TEXT.bytes() {
+    for byte in text.bytes() {
         let glyph = glyph(byte);
         for row in 0..8u64 {
             let bits = glyph[row as usize];
@@ -173,11 +183,15 @@ fn glyph(byte: u8) -> [u8; 8] {
         b'b' => [0x60, 0x60, 0x7c, 0x66, 0x66, 0x66, 0x7c, 0x00],
         b'd' => [0x06, 0x06, 0x3e, 0x66, 0x66, 0x66, 0x3e, 0x00],
         b'e' => [0x00, 0x00, 0x3c, 0x66, 0x7e, 0x60, 0x3c, 0x00],
+        b'g' => [0x00, 0x00, 0x3e, 0x66, 0x66, 0x3e, 0x06, 0x3c],
         b'k' => [0x60, 0x60, 0x6c, 0x78, 0x6c, 0x66, 0x66, 0x00],
         b'l' => [0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x1c, 0x00],
         b'n' => [0x00, 0x00, 0x7c, 0x66, 0x66, 0x66, 0x66, 0x00],
+        b'o' => [0x00, 0x00, 0x3c, 0x66, 0x66, 0x66, 0x3c, 0x00],
         b'p' => [0x00, 0x00, 0x7c, 0x66, 0x7c, 0x60, 0x60, 0x00],
         b'r' => [0x00, 0x00, 0x6c, 0x76, 0x60, 0x60, 0x60, 0x00],
+        b's' => [0x00, 0x00, 0x3e, 0x60, 0x3c, 0x06, 0x7c, 0x00],
+        b't' => [0x30, 0x30, 0x7c, 0x30, 0x30, 0x30, 0x1c, 0x00],
         _ => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
     }
 }

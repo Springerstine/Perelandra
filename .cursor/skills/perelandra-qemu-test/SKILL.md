@@ -20,15 +20,17 @@ Run the commands in [CONTRIBUTING.md](../../../CONTRIBUTING.md). Use only the bo
 
 `PERELANDRA_CPU=SandyBridge ./scripts/run.sh` is an optional negative AVX2 boot. A pass ends with `ok: AVX2 refused (SandyBridge), runner fail`.
 
+`PERELANDRA_SCENARIO=<name> ./scripts/run.sh` runs one storage or approval scenario. [docs/agent-without-keys.md](../../../docs/agent-without-keys.md) lists them. Run the default boot first.
+
 ## Serial output
 
-`scripts/run.sh` runs the COM1, COM2, and `check-log` checks itself. Read its last line.
+`scripts/run.sh` runs the COM1, COM2, `check-log`, and `w3host.py verify` checks itself. Read its last line.
 
 - `build/com1.log` holds escaped COM1 output.
 - `build/com2.log` holds raw COM2 bytes. Print it with `python3 scripts/serial_text.py print build/com2.log 1048576`.
-- Each boot overwrites both logs.
+- Each boot overwrites both logs and `build/data.img`.
 - QEMU exit 33 means `ended`. The COM1 checks decide the result. Exit 35 means `fail`.
-- Any other status, including the timeout (90 seconds by default), is an error.
+- Any other status, including the timeout (90 seconds by default), is an error. `scripts/w3host.py drive` returns 124 on timeout and 125 when the input script or QMP fails.
 
 ## M1 Max host
 
@@ -46,14 +48,15 @@ P10-1 allows only virtio-blk `1af4:1001` and `1af4:1042` for block devices. Do n
 
 `kernel/src/pci.rs` holds the allow-list. It also allows qemu-xhci and QEMU display devices. Do not change it in a config-only task.
 
-`scripts/run.sh` boots a USB disk. The q35 machine has a built-in ICH9 AHCI controller (`8086:2922`). A positive boot requires its command register to be cleared.
+`scripts/run.sh` boots a USB disk. It also attaches a virtio-blk data disk, a SATA decoy, and an NVMe decoy. The q35 machine has a built-in ICH9 AHCI controller (`8086:2922`). A positive boot requires its command register to be cleared.
 
 To verify the guard:
 
 1. Confirm that the only virtio IDs in `kernel/src/pci.rs` are `1af4:1001` and `1af4:1042`.
 2. Confirm that the tree has no AHCI, NVMe, SATA, or IDE probe or driver.
 3. Run a positive boot. Confirm that COM1 shows `id 0x00008086:0x00002922` with `io 0 mem 0 bm 0 cleared`.
-4. If a change adds a disk path, fail closed unless that path stays inside the P10-1 allow-list.
+4. Confirm that the run prints `ok: SATA and NVMe decoy disks unchanged (SHA-512)`.
+5. If a change adds a disk path, fail closed unless that path stays inside the P10-1 allow-list.
 
 ## Report
 

@@ -8,8 +8,9 @@
 //! bring-up check is two software breakpoints that both return.
 //!
 //! A transition from ring 3 `swapgs` onto the kernel GS before the handler
-//! runs, including IST vectors. The matching `swapgs` runs only when `iretq`
-//! returns to ring 3 (R-L7).
+//! runs. The matching `swapgs` runs only when `iretq` returns to ring 3.
+//! NMI can land inside the syscall entry window, so it picks the swap from
+//! the live GS base and not from CS.
 
 #[cfg(feature = "qemu")]
 use core::sync::atomic::AtomicBool;
@@ -221,12 +222,13 @@ unsafe fn patch_sched_gates(idt: *mut Entry, addrs: &[u64; IDT_LEN]) {
     unsafe {
         (*idt.add(0x40)) = Entry::gate(addrs[0x40], 0);
         (*idt.add(0x41)) = Entry::gate(addrs[0x41], 0);
+        (*idt.add(0x42)) = Entry::gate(addrs[0x42], 0);
     }
 }
 
 /// Overflow the stack `_start` is running on.
 ///
-/// `rsp` must already sit in the 16 KiB kernel stack. The push moves to
+/// `rsp` must already sit in the 64 KiB kernel stack. The push moves to
 /// that stack's bottom, so the store and the #PF frame both land in the
 /// unmapped guard. #DF is delivered on IST1. Resuming is a QEMU test only.
 #[cfg(feature = "qemu")]
@@ -277,15 +279,29 @@ extern "C" fn exception_entry(frame: *mut Saved) {
     // SAFETY: the stub passes the register frame it just built on the
     // interrupt stack. The frame lives until `iretq`.
     let from_user = unsafe { (*frame)._cs & 3 == 3 };
+    let vector = unsafe { (*frame).vector };
+    if vector == 2 {
+        nmi_entry(from_user);
+        return;
+    }
     if from_user {
         swapgs();
     }
-    let vector = unsafe { (*frame).vector };
     if vector == 0x40 {
         // EOI before a possible switch so the incoming thread never inherits
         // a pending LAPIC timer, including `thread_trampoline` -> `sysretq`.
         lapic_eoi();
-        crate::sched::on_lapic_timer();
+        crate::sched::on_lapic_timer(from_user);
+        swapgs_back_if_user(frame, from_user);
+        return;
+    }
+    if vector == u64::from(crate::sched::KICK_VECTOR) {
+        crate::sched::on_kick_ipi(from_user);
+        swapgs_back_if_user(frame, from_user);
+        return;
+    }
+    if vector == 0xff {
+        // Spurious LAPIC interrupt. No EOI.
         swapgs_back_if_user(frame, from_user);
         return;
     }
@@ -357,6 +373,10 @@ extern "C" fn exception_entry(frame: *mut Saved) {
             return;
         }
     }
+    // Any other exception in a supervised ring-3 thread ends that thread.
+    if from_user && vector < 32 && vector != 8 && vector != 18 && crate::sched::this_thread().is_some() {
+        crate::sched::exit_current(crate::sched::Stop::Fault(vector as u8));
+    }
     // Eager XSAVE keeps CR0.TS clear, so #NM is a fault, not a lazy switch.
     // #XM is the SIMD floating-point exception. Record the hit, then fail.
     if vector == 7 {
@@ -369,6 +389,33 @@ extern "C" fn exception_entry(frame: *mut Saved) {
     com1_dec(vector);
     com1_log("\n");
     x86::debug_exit(0x11);
+}
+
+/// NMI. Outside a self-test an NMI is fatal.
+fn nmi_entry(from_user: bool) {
+    let swapped = gs_base() == 0;
+    if swapped {
+        swapgs();
+    }
+    #[cfg(feature = "qemu")]
+    if crate::w2exit::on_nmi(from_user, gs_base()) {
+        if swapped {
+            swapgs();
+        }
+        return;
+    }
+    let _ = from_user;
+    com1_log("perelandra: exception 2\n");
+    x86::debug_exit(0x11);
+}
+
+fn gs_base() -> u64 {
+    let low: u32;
+    let high: u32;
+    unsafe {
+        core::arch::asm!("rdmsr", in("ecx") 0xc000_0101u32, out("eax") low, out("edx") high, options(nomem, nostack, preserves_flags));
+    }
+    (u64::from(high) << 32) | u64::from(low)
 }
 
 fn swapgs() {

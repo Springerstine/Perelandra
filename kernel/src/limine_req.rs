@@ -405,3 +405,59 @@ pub fn copy_mp(out: &mut [MpCpu]) -> Result<usize, &'static str> {
         Ok(response.cpu_count as usize)
     }
 }
+
+const fn request(a: u64, b: u64) -> BootCell<Request> {
+    BootCell::new(Request { id: [0xc7b1dd30df4c8b88, 0x0a82e883a194f07b, a, b], revision: 0, response: 0 })
+}
+
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static EXEC_FILE_REQUEST: BootCell<Request> = request(0xad97e90e83f1ed67, 0x31eb5d1c5ff23b69);
+
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static CMDLINE_REQUEST: BootCell<Request> = request(0x4b161536e598651e, 0xb390ad4a2f1f303a);
+
+/// Second word of a `{revision, pointer}` response.
+fn response_ptr(req: &BootCell<Request>) -> Option<u64> {
+    // SAFETY: Limine writes the response before entry and maps it for this boot.
+    unsafe {
+        let resp = core::ptr::read_volatile(&raw const (*req.as_ptr()).response);
+        if resp == 0 {
+            return None;
+        }
+        let ptr = core::ptr::read_volatile((resp + 8) as *const u64);
+        (ptr != 0).then_some(ptr)
+    }
+}
+
+/// Bytes of the kernel file and the GPT UUID of the partition it came
+/// from, in on-disk byte order.
+pub fn executable_file() -> Option<(&'static [u8], [u8; 16])> {
+    let f = response_ptr(&EXEC_FILE_REQUEST)?;
+    // SAFETY: `f` is a `limine_file`. Bootloader memory is never reused.
+    unsafe {
+        let addr = core::ptr::read_volatile((f + 8) as *const u64);
+        let size = core::ptr::read_volatile((f + 16) as *const u64);
+        let uuid = core::ptr::read_volatile((f + 80) as *const [u8; 16]);
+        if addr == 0 || size == 0 || size > 64 << 20 {
+            return None;
+        }
+        Some((core::slice::from_raw_parts(addr as *const u8, size as usize), uuid))
+    }
+}
+
+/// Kernel command line. Empty when absent.
+#[allow(dead_code)]
+pub fn cmdline() -> &'static [u8] {
+    let Some(p) = response_ptr(&CMDLINE_REQUEST) else { return &[] };
+    let p = p as *const u8;
+    let mut n = 0;
+    // SAFETY: Limine supplies a NUL-terminated string.
+    unsafe {
+        while n < 64 && *p.add(n) != 0 {
+            n += 1;
+        }
+        core::slice::from_raw_parts(p, n)
+    }
+}

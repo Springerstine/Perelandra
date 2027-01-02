@@ -5,7 +5,7 @@
 //! The bootloader parks every application processor. The BSP builds per-CPU
 //! tables, then release-stores an entry point into `goto_address`. Each AP
 //! switches onto its kernel stack, loads CR3, GDT, TSS, IDT, XCR0, and the
-//! LAPIC timer, then prints one COM1 line and halts.
+//! LAPIC timer, then prints one COM1 line and enters the idle loop in `sched`.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -62,6 +62,7 @@ extern "C" fn ap_main(info: *mut u8) -> ! {
         Ok(slot) => {
             ap::report(&slot);
             ARRIVED.fetch_add(1, Ordering::Release);
+            crate::sched::ap_idle(index as usize);
         }
         Err(_) => {
             FAILED.fetch_add(1, Ordering::Release);
