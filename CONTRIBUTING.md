@@ -38,7 +38,7 @@ For a change to storage, approval, or input, also run each scenario after the de
 
 ```sh
 for s in replay deny-mount timeout no-flush dup-uuid wrong-uuid two-disks no-disk bad-audit audit-gap bad-store; do
-    PERELANDRA_SCENARIO=$s ./scripts/run.sh || break
+    PERELANDRA_SCENARIO=$s ./scripts/run.sh || { echo "failed: $s"; break; }
 done
 ```
 
