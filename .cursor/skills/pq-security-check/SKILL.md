@@ -21,6 +21,7 @@ These exceptions exist today. Report them when a change touches them. Do not ext
 - `boot/limine.lock` and `boot/ovmf.lock` pin SHA-256. `scripts/run.sh` checks those pins. Keep the checks in place.
   - Reason: upstream publishes SHA-256, and a change needs a code change.
   - Plan: compute SHA-512 locally from each verified file and pin that value.
+  - Owner: Dev Tech Lead.
   - Review date: 2027-04-01.
 - `scripts/run.sh` fetches Limine with `curl --tlsv1.2` and does not require `X25519MLKEM768`.
   - Reason: OpenSSL 3.0.13 on the test host cannot offer `X25519MLKEM768`.
@@ -35,7 +36,7 @@ These exceptions exist today. Report them when a change touches them. Do not ext
 2. Check that each one uses a required algorithm.
 3. Check that a failed negotiation in our code stops the connection. Our code must not fall back to classical crypto.
 4. If a third-party service falls back to classical crypto, flag it to the owner in the report. Name the service and the negotiated group.
-5. Check each downloaded binary or archive against a pinned SHA-512, SHA-384, or SHA-3 hash. Only the recorded exceptions above may differ.
+5. Check each downloaded binary or archive against a pinned SHA-512, SHA-384, or SHA-3 hash. Only the recorded exceptions above may differ. Also verify its Ed25519 + ML-DSA-65 signature when one is available.
 6. Search the diff for secrets. Do not print a secret that you find.
 
 ## Rules
