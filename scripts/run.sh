@@ -5,6 +5,7 @@
 # PERELANDRA_CPU selects the guest CPU. Empty keeps KVM host, or Skylake-Client
 # on TCG. qemu64 and SandyBridge are negative AVX2 boots: the guest must
 # refuse and QEMU must exit 35.
+# PERELANDRA_SCENARIO selects a Wave 3 scenario. See scripts/w3host.py.
 
 set -euo pipefail
 
@@ -43,6 +44,16 @@ case "$profile" in
         ;;
 esac
 echo "profile: ${profile}"
+
+scenario="${PERELANDRA_SCENARIO:-main}"
+case "$scenario" in
+    main | replay | deny-mount | timeout | no-flush | dup-uuid | wrong-uuid | two-disks | no-disk | bad-audit | audit-gap | bad-store) ;;
+    *)
+        echo "unknown PERELANDRA_SCENARIO: ${scenario}" >&2
+        exit 1
+        ;;
+esac
+echo "scenario: ${scenario}"
 
 version=$(pin version)
 url=$(pin url)
@@ -93,17 +104,25 @@ truncate -s 64M "$img"
 sfdisk "$img" <<EOF >/dev/null
 label: gpt
 unit: sectors
-start=2048, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name=ESP
+start=2048, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, uuid=6E0B5D1C-4F2A-4C8E-9B37-A1D2C3E4F506, name=ESP
 EOF
 part_sectors=$(sfdisk -J "$img" | python3 -c 'import json,sys; print(json.load(sys.stdin)["partitiontable"]["partitions"][0]["size"])')
 truncate -s $((part_sectors * 512)) "$esp"
 mkfs.fat -F 32 -n PERELANDRA "$esp" >/dev/null
 mmd -i "$esp" ::/EFI ::/EFI/BOOT ::/boot
 mcopy -i "$esp" "$efi" ::/EFI/BOOT/BOOTX64.EFI
-mcopy -i "$esp" "$root/boot/limine.conf" ::/EFI/BOOT/limine.conf
-mcopy -i "$esp" "$root/boot/limine.conf" ::/boot/limine.conf
+conf="$build/limine.conf"
+cp "$root/boot/limine.conf" "$conf"
+if [[ "$scenario" != "main" ]]; then
+    echo "    cmdline: ${scenario}" >>"$conf"
+fi
+mcopy -i "$esp" "$conf" ::/EFI/BOOT/limine.conf
+mcopy -i "$esp" "$conf" ::/boot/limine.conf
 mcopy -i "$esp" "$kernel" ::/boot/kernel
 dd if="$esp" of="$img" bs=512 seek=2048 conv=notrunc status=none
+# The data disk carries the same partition UUID as the boot ESP. The SATA
+# and NVMe decoys carry it too and must stay unchanged.
+python3 "$root/scripts/w3host.py" prepare "$scenario" "$build" "$img"
 
 ovmf="${OVMF:-}"
 if [[ -z "$ovmf" ]]; then
@@ -192,7 +211,30 @@ qemu=(
     -chardev socket,id=com2,path="$rundir/com2.sock",server=on,wait=off
     -serial stdio
     -serial chardev:com2
+    -qmp unix:"$rundir/qmp.sock",server=on,wait=off
+    -drive if=none,id=sata,format=raw,file="$build/sata.img"
+    -device ide-hd,drive=sata,bus=ide.0
+    -drive if=none,id=nvme,format=raw,file="$build/nvme.img"
+    -device nvme,drive=nvme,serial=decoy0
 )
+blk="virtio-blk-pci,drive=data,disable-legacy=on,serial=perelandra0"
+case "$scenario" in
+    no-disk) ;;
+    no-flush)
+        qemu+=(-drive if=none,id=data,format=raw,file="$build/data.img" -device "$blk,write-cache=off,config-wce=off")
+        ;;
+    two-disks)
+        qemu+=(-drive if=none,id=data,format=raw,file="$build/data.img" -device "$blk"
+            -drive if=none,id=data2,format=raw,file="$build/data2.img" -device virtio-blk-pci,drive=data2)
+        ;;
+    replay)
+        # The transitional ID 1af4:1001 also works through the modern caps.
+        qemu+=(-drive if=none,id=data,format=raw,file="$build/data.img" -device virtio-blk-pci,drive=data,disable-legacy=off)
+        ;;
+    *)
+        qemu+=(-drive if=none,id=data,format=raw,file="$build/data.img" -device "$blk")
+        ;;
+esac
 cpu_case="${PERELANDRA_CPU:-}"
 avx_refuse=""
 case "$cpu_case" in
@@ -229,15 +271,14 @@ log="$build/com1.log"
 : >"$log"
 echo "qemu: ${qemu[*]}"
 set +e
-timeout --foreground "$timeout_s" "${qemu[@]}" 2>&1 \
-    | python3 -u "$root/scripts/serial_text.py" filter "$log_cap" \
+# The driver escapes COM1 with serial_text.py and enforces the timeout.
+python3 -u "$root/scripts/w3host.py" drive "$scenario" "$rundir/qmp.sock" "$timeout_s" "$log_cap" -- "${qemu[@]}" \
     | tee "$log"
 pipe_status=("${PIPESTATUS[@]}")
 set -e
 qemu_status=${pipe_status[0]}
-filter_status=${pipe_status[1]}
-if [[ "$filter_status" -ne 0 ]]; then
-    echo "COM1 escape filter failed: ${filter_status}" >&2
+if [[ "${pipe_status[1]}" -ne 0 ]]; then
+    echo "COM1 log write failed: ${pipe_status[1]}" >&2
     exit 1
 fi
 runner_class=$(python3 "$root/scripts/runner.py" classify "$qemu_status")
@@ -379,6 +420,10 @@ if [[ "$check_cpu" == "SandyBridge" ]]; then
 fi
 if ! python3 "$root/scripts/runner.py" check-log "$log" "$check_cpu"; then
     echo "COM1 log failed runner.py check-log" >&2
+    exit 1
+fi
+if ! python3 "$root/scripts/w3host.py" verify "$scenario" "$build" "$log" "$kernel"; then
+    echo "Wave 3 checks failed" >&2
     exit 1
 fi
 echo "ok: COM1 checks passed, runner ended (QEMU 33, grader decided)"

@@ -1,28 +1,24 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! QEMU virtio-blk driver. Allow-listed IDs only: `1af4:1001`, `1af4:1042`.
+//! QEMU virtio-blk driver, modern PCI transport. Allow-listed IDs only:
+//! `1af4:1001` and `1af4:1042`.
 //!
 //! Opcodes: IN, OUT, FLUSH, GET_ID. DISCARD, WRITE_ZEROES, and
-//! SECURE_ERASE are denied. `VIRTIO_BLK_T_FLUSH` only if FLUSH was
-//! negotiated. No AHCI, NVMe, SATA, or IDE probe.
-//!
-//! `kernel_main` does not call this module. `kernel/src/pci.rs` stays
-//! integrator-owned and is not widened. This module reads PCI config
-//! space itself and binds only the frozen pair.
+//! SECURE_ERASE are denied. Every write checks the write guard here, at
+//! the last step before the device. The driver binds only in the QEMU
+//! build and only when exactly one allow-listed function exists.
 
 #![allow(dead_code)]
 
-use core::sync::atomic::{AtomicBool, Ordering, fence};
+use core::sync::atomic::{Ordering, fence};
 
 use crate::heap;
 use crate::limine_req;
-use crate::x86::{inb, inl, inw, outb, outl, outw};
+use crate::sync::SpinLock;
+use crate::x86::{inl, inw, outl, outw};
 
-/// PCI vendor for virtio.
 pub const VENDOR: u16 = 0x1af4;
-/// Transitional virtio-blk.
 pub const DEVICE_TRANSITIONAL: u16 = 0x1001;
-/// Modern virtio-blk.
 pub const DEVICE_MODERN: u16 = 0x1042;
 
 pub const VIRTIO_BLK_T_IN: u32 = 0;
@@ -35,19 +31,15 @@ pub const VIRTIO_BLK_T_SECURE_ERASE: u32 = 14;
 
 const SECTOR: usize = 512;
 const PAGE: u64 = 4096;
-const QUEUE_MAX: u16 = 8;
-const SPIN_LIMIT: u32 = 10_000_000;
+const QUEUE_SIZE: u16 = 8;
+const IO_TIMEOUT_MS: u64 = 5000;
+const MAX_BAR_MAP: u32 = 1 << 20;
 
 const PCI_ADDR: u16 = 0xcf8;
 const PCI_DATA: u16 = 0xcfc;
-const PCI_CMD_IO: u16 = 1;
 const PCI_CMD_MEM: u16 = 1 << 1;
 const PCI_CMD_BM: u16 = 1 << 2;
-
-const VIRTIO_PCI_CAP_COMMON: u8 = 1;
-const VIRTIO_PCI_CAP_NOTIFY: u8 = 2;
-const VIRTIO_PCI_CAP_ISR: u8 = 3;
-const VIRTIO_PCI_CAP_DEVICE: u8 = 4;
+const PCI_CMD_INTX_OFF: u16 = 1 << 10;
 
 const STATUS_ACK: u8 = 1;
 const STATUS_DRIVER: u8 = 2;
@@ -55,13 +47,12 @@ const STATUS_DRIVER_OK: u8 = 4;
 const STATUS_FEATURES_OK: u8 = 8;
 const STATUS_FAILED: u8 = 128;
 
+const VIRTIO_BLK_F_RO: u32 = 1 << 5;
 const VIRTIO_BLK_F_FLUSH: u32 = 1 << 9;
-const VIRTIO_F_VERSION_1_HI: u32 = 1; // bit 32
+const VIRTIO_F_VERSION_1_HI: u32 = 1;
 
 const DESC_F_NEXT: u16 = 1;
 const DESC_F_WRITE: u16 = 2;
-
-const BLK_S_OK: u8 = 0;
 
 const PRESENT: u64 = 1;
 const WRITE: u64 = 1 << 1;
@@ -75,531 +66,372 @@ const ADDR: u64 = 0x000f_ffff_ffff_f000;
 const TABLE: u64 = PRESENT | WRITE | ACCESSED;
 const MMIO: u64 = PRESENT | WRITE | ACCESSED | DIRTY | NX | GLOBAL | PCD | PWT;
 
-/// True only for the frozen allow-list pair.
+/// True only for the allow-list pair.
 pub const fn id_allowed(vendor: u16, device: u16) -> bool {
     vendor == VENDOR && (device == DEVICE_TRANSITIONAL || device == DEVICE_MODERN)
 }
 
 /// True for IN, OUT, FLUSH, and GET_ID only.
 pub const fn opcode_allowed(opcode: u32) -> bool {
-    matches!(
-        opcode,
-        VIRTIO_BLK_T_IN | VIRTIO_BLK_T_OUT | VIRTIO_BLK_T_FLUSH | VIRTIO_BLK_T_GET_ID
-    )
-}
-
-static LOCK: AtomicBool = AtomicBool::new(false);
-static mut DEV: Device = Device::empty();
-
-struct Guard;
-
-impl Drop for Guard {
-    fn drop(&mut self) {
-        LOCK.store(false, Ordering::Release);
-    }
-}
-
-fn lock() -> Guard {
-    while LOCK
-        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        core::hint::spin_loop();
-    }
-    Guard
+    matches!(opcode, VIRTIO_BLK_T_IN | VIRTIO_BLK_T_OUT | VIRTIO_BLK_T_FLUSH | VIRTIO_BLK_T_GET_ID)
 }
 
 #[derive(Clone, Copy)]
-enum Cfg {
-    None,
-    Legacy { iobase: u16, cfg_off: u16 },
-    Modern {
-        common: u64,
-        notify: u64,
-        notify_mult: u32,
-        isr: u64,
-        device: u64,
-    },
-}
-
 struct Device {
     bound: bool,
+    tried: bool,
     flush_ok: bool,
-    modern: bool,
     capacity: u64,
-    qsz: u16,
-    last_used: u16,
-    cfg: Cfg,
-    desc_phys: u64,
-    avail_phys: u64,
-    used_phys: u64,
-    hdr_phys: u64,
-    data_phys: u64,
-    status_phys: u64,
-    id_phys: u64,
+    avail_idx: u16,
+    used_idx: u16,
+    common: u64,
+    notify: u64,
     hhdm: u64,
+    desc: u64,
+    avail: u64,
+    used: u64,
+    hdr: u64,
+    data: u64,
+}
+
+const EMPTY: Device = Device {
+    bound: false, tried: false, flush_ok: false, capacity: 0, avail_idx: 0, used_idx: 0,
+    common: 0, notify: 0, hhdm: 0, desc: 0, avail: 0, used: 0, hdr: 0, data: 0,
+};
+
+static DEV: SpinLock<Device> = SpinLock::new(EMPTY);
+
+/// Bind the one allow-listed function. Fails closed on zero or several.
+pub fn bind() -> Result<(), &'static str> {
+    if !cfg!(feature = "qemu") {
+        return Err("virtio-blk is qemu only");
+    }
+    let mut d = DEV.lock();
+    if d.tried {
+        return Err("virtio-blk bind already tried");
+    }
+    d.tried = true;
+    let (dev, func) = find_one()?;
+    let id = pci_r32(0, dev, func, 0);
+    if !id_allowed(id as u16, (id >> 16) as u16) {
+        return Err("virtio-blk id not allow-listed");
+    }
+    d.hhdm = limine_req::hhdm_offset().ok_or("no higher-half map")?;
+    let cmd = pci_r16(0, dev, func, 0x04);
+    pci_w16(0, dev, func, 0x04, cmd | PCI_CMD_MEM | PCI_CMD_BM | PCI_CMD_INTX_OFF);
+    let back = pci_r16(0, dev, func, 0x04);
+    let result = if back & (PCI_CMD_MEM | PCI_CMD_BM) != PCI_CMD_MEM | PCI_CMD_BM {
+        Err("virtio-blk pci command")
+    } else {
+        setup(&mut d, dev, func)
+    };
+    if result.is_err() {
+        if d.common != 0 {
+            mmio_w8(d.common + 0x14, STATUS_FAILED);
+        }
+        pci_w16(0, dev, func, 0x04, cmd & !PCI_CMD_BM);
+        d.bound = false;
+        d.flush_ok = false;
+    }
+    result
+}
+
+pub fn is_bound() -> bool {
+    DEV.lock().bound
+}
+
+pub fn capacity_sectors() -> u64 {
+    let d = DEV.lock();
+    if d.bound { d.capacity } else { 0 }
+}
+
+/// True only when `VIRTIO_BLK_F_FLUSH` was negotiated on a writable disk.
+pub fn flush_negotiated() -> bool {
+    let d = DEV.lock();
+    d.bound && d.flush_ok
+}
+
+fn check_len(len: usize) -> Result<u64, &'static str> {
+    if len == 0 || len % SECTOR != 0 {
+        return Err("virtio-blk length");
+    }
+    Ok((len / SECTOR) as u64)
+}
+
+pub fn read(lba: u64, buf: &mut [u8]) -> Result<(), &'static str> {
+    let sectors = check_len(buf.len())?;
+    let mut d = DEV.lock();
+    d.check_range(lba, sectors)?;
+    let mut at = lba;
+    for chunk in buf.chunks_mut(PAGE as usize) {
+        d.submit(VIRTIO_BLK_T_IN, at, chunk.len())?;
+        unsafe { core::ptr::copy_nonoverlapping((d.data + d.hhdm) as *const u8, chunk.as_mut_ptr(), chunk.len()) };
+        at += (chunk.len() / SECTOR) as u64;
+    }
+    Ok(())
+}
+
+/// Write sectors. The write guard decides here for every caller.
+pub fn write(lba: u64, buf: &[u8]) -> Result<(), &'static str> {
+    let sectors = check_len(buf.len())?;
+    let mut d = DEV.lock();
+    d.check_range(lba, sectors)?;
+    if !d.flush_ok {
+        return Err("virtio-blk flush not negotiated");
+    }
+    if !crate::write_guard::allow_write(lba, sectors) {
+        return Err("virtio-blk write denied");
+    }
+    let mut at = lba;
+    for chunk in buf.chunks(PAGE as usize) {
+        unsafe { core::ptr::copy_nonoverlapping(chunk.as_ptr(), (d.data + d.hhdm) as *mut u8, chunk.len()) };
+        d.submit(VIRTIO_BLK_T_OUT, at, chunk.len())?;
+        at += (chunk.len() / SECTOR) as u64;
+    }
+    Ok(())
+}
+
+pub fn flush() -> Result<(), &'static str> {
+    let mut d = DEV.lock();
+    if !d.bound {
+        return Err("virtio-blk not bound");
+    }
+    if !d.flush_ok {
+        return Err("virtio-blk flush not negotiated");
+    }
+    d.submit(VIRTIO_BLK_T_FLUSH, 0, 0)
+}
+
+pub fn get_id(out: &mut [u8; 20]) -> Result<(), &'static str> {
+    let mut d = DEV.lock();
+    if !d.bound {
+        return Err("virtio-blk not bound");
+    }
+    unsafe { core::ptr::write_bytes((d.data + d.hhdm) as *mut u8, 0, 20) };
+    d.submit(VIRTIO_BLK_T_GET_ID, 0, 20)?;
+    unsafe { core::ptr::copy_nonoverlapping((d.data + d.hhdm) as *const u8, out.as_mut_ptr(), 20) };
+    Ok(())
+}
+
+/// Offer a raw opcode to the driver. Only a denied opcode is accepted
+/// as input here, and the driver's own check refuses it.
+pub fn probe_opcode(opcode: u32) -> Result<(), &'static str> {
+    if opcode_allowed(opcode) {
+        return Err("virtio-blk probe needs a denied opcode");
+    }
+    DEV.lock().submit(opcode, 0, 0)
 }
 
 impl Device {
-    const fn empty() -> Self {
-        Self {
-            bound: false,
-            flush_ok: false,
-            modern: false,
-            capacity: 0,
-            qsz: 0,
-            last_used: 0,
-            cfg: Cfg::None,
-            desc_phys: 0,
-            avail_phys: 0,
-            used_phys: 0,
-            hdr_phys: 0,
-            data_phys: 0,
-            status_phys: 0,
-            id_phys: 0,
-            hhdm: 0,
-        }
-    }
-}
-
-/// Bind one allow-listed function. Fail closed on any other ID.
-pub fn bind(vendor: u16, device: u16) -> Result<(), &'static str> {
-    if !id_allowed(vendor, device) {
-        return Err("virtio-blk id not allow-listed");
-    }
-    let _g = lock();
-    unsafe {
-        if DEV.bound {
-            return Ok(());
-        }
-    }
-    let loc = find_function(vendor, device).ok_or("virtio-blk function not found")?;
-    enable_pci(loc.0, loc.1, loc.2)?;
-    let hhdm = limine_req::hhdm_offset().ok_or("no higher-half map")?;
-    let mut dev = Device::empty();
-    dev.hhdm = hhdm;
-    setup_cfg(&mut dev, loc.0, loc.1, loc.2, device)?;
-    negotiate(&mut dev)?;
-    alloc_rings(&mut dev)?;
-    setup_queue(&mut dev)?;
-    driver_ok(&mut dev)?;
-    unsafe {
-        DEV = dev;
-    }
-    Ok(())
-}
-
-/// True after a successful [`bind`].
-pub fn is_bound() -> bool {
-    unsafe { DEV.bound }
-}
-
-/// Capacity in 512-byte sectors. Zero until bind.
-pub fn capacity_sectors() -> u64 {
-    unsafe { DEV.capacity }
-}
-
-/// True only when `VIRTIO_BLK_F_FLUSH` was negotiated.
-pub fn flush_negotiated() -> bool {
-    unsafe { DEV.flush_ok }
-}
-
-/// Read sectors. `buf` length must be a multiple of 512.
-pub fn read(lba: u64, buf: &mut [u8]) -> Result<(), &'static str> {
-    io(VIRTIO_BLK_T_IN, lba, buf)
-}
-
-/// Write sectors. Callers must pass the write guard first.
-pub fn write(lba: u64, buf: &[u8]) -> Result<(), &'static str> {
-    if buf.len() % SECTOR != 0 || buf.is_empty() {
-        return Err("virtio-blk write length");
-    }
-    let _g = lock();
-    let mut off = 0usize;
-    let mut sector = lba;
-    while off < buf.len() {
-        let chunk = core::cmp::min(PAGE as usize, buf.len() - off);
-        unsafe {
-            if !DEV.bound {
-                return Err("virtio-blk not bound");
-            }
-            copy_to_phys(DEV.data_phys, DEV.hhdm, &buf[off..off + chunk]);
-            submit_locked(VIRTIO_BLK_T_OUT, sector, chunk)?;
-        }
-        off += chunk;
-        sector = sector
-            .checked_add((chunk / SECTOR) as u64)
-            .ok_or("virtio-blk lba overflow")?;
-    }
-    Ok(())
-}
-
-/// Flush. `committed` is allowed only after this succeeds.
-/// Fails closed when FLUSH was not negotiated (volatile cache).
-pub fn flush() -> Result<(), &'static str> {
-    let _g = lock();
-    unsafe {
-        if !DEV.bound {
+    fn check_range(&self, lba: u64, sectors: u64) -> Result<(), &'static str> {
+        if !self.bound {
             return Err("virtio-blk not bound");
         }
-        if !DEV.flush_ok {
-            return Err("virtio-blk flush not negotiated");
+        match lba.checked_add(sectors) {
+            Some(end) if end <= self.capacity => Ok(()),
+            _ => Err("virtio-blk lba past capacity"),
         }
-        submit_locked(VIRTIO_BLK_T_FLUSH, 0, 0)
     }
-}
 
-/// Read the 20-byte device id into `out`.
-pub fn get_id(out: &mut [u8; 20]) -> Result<(), &'static str> {
-    let _g = lock();
-    unsafe {
-        if !DEV.bound {
-            return Err("virtio-blk not bound");
-        }
-        submit_locked(VIRTIO_BLK_T_GET_ID, 0, 20)?;
-        copy_from_phys(DEV.id_phys, DEV.hhdm, out);
+    fn kill(&mut self, why: &'static str) -> Result<(), &'static str> {
+        // A late completion could hit a reused buffer. Stop the device.
+        mmio_w8(self.common + 0x14, 0);
+        self.bound = false;
+        self.flush_ok = false;
+        Err(why)
     }
-    Ok(())
-}
 
-fn io(opcode: u32, lba: u64, buf: &mut [u8]) -> Result<(), &'static str> {
-    if !opcode_allowed(opcode) {
-        return Err("virtio-blk opcode denied");
-    }
-    if opcode != VIRTIO_BLK_T_IN {
-        return Err("virtio-blk read opcode");
-    }
-    if buf.len() % SECTOR != 0 || buf.is_empty() {
-        return Err("virtio-blk read length");
-    }
-    let _g = lock();
-    let mut off = 0usize;
-    let mut sector = lba;
-    while off < buf.len() {
-        let chunk = core::cmp::min(PAGE as usize, buf.len() - off);
+    fn set_desc(&self, i: u64, addr: u64, len: u32, flags: u16, next: u16) {
+        let p = self.desc + self.hhdm + i * 16;
         unsafe {
-            if !DEV.bound {
-                return Err("virtio-blk not bound");
-            }
-            submit_locked(VIRTIO_BLK_T_IN, sector, chunk)?;
-            copy_from_phys(DEV.data_phys, DEV.hhdm, &mut buf[off..off + chunk]);
+            core::ptr::write_volatile(p as *mut u64, addr);
+            core::ptr::write_volatile((p + 8) as *mut u32, len);
+            core::ptr::write_volatile((p + 12) as *mut u16, flags);
+            core::ptr::write_volatile((p + 14) as *mut u16, next);
         }
-        off += chunk;
-        sector = sector
-            .checked_add((chunk / SECTOR) as u64)
-            .ok_or("virtio-blk lba overflow")?;
     }
-    Ok(())
-}
 
-unsafe fn submit_locked(opcode: u32, sector: u64, data_len: usize) -> Result<(), &'static str> {
-    unsafe {
+    fn submit(&mut self, opcode: u32, sector: u64, len: usize) -> Result<(), &'static str> {
         if !opcode_allowed(opcode) {
             return Err("virtio-blk opcode denied");
         }
-        if opcode == VIRTIO_BLK_T_IN || opcode == VIRTIO_BLK_T_OUT {
-            let sectors = (data_len / SECTOR) as u64;
-            let end = sector
-                .checked_add(sectors)
-                .ok_or("virtio-blk lba overflow")?;
-            if DEV.capacity != 0 && end > DEV.capacity {
-                return Err("virtio-blk lba past capacity");
-            }
+        if !self.bound {
+            return Err("virtio-blk not bound");
         }
-        write_hdr(opcode, sector);
-        write_status(0xff);
-        let n = if opcode == VIRTIO_BLK_T_FLUSH {
-            fill_flush_desc()
-        } else if opcode == VIRTIO_BLK_T_GET_ID {
-            fill_id_desc()
-        } else {
-            fill_rw_desc(opcode, data_len)
-        };
-        let _ = n;
-        push_avail(0);
-        notify();
-        wait_used()?;
-        if read_status() != BLK_S_OK {
-            return Err("virtio-blk request failed");
+        let hdr = self.hdr + self.hhdm;
+        let status = (hdr + 64) as *mut u8;
+        let avail = self.avail + self.hhdm;
+        let used = self.used + self.hhdm;
+        unsafe {
+            core::ptr::write_volatile(hdr as *mut u32, opcode);
+            core::ptr::write_volatile((hdr + 4) as *mut u32, 0);
+            core::ptr::write_volatile((hdr + 8) as *mut u64, sector);
+            core::ptr::write_volatile(status, 0xff);
+            self.set_desc(0, self.hdr, 16, DESC_F_NEXT, 1);
+            if opcode == VIRTIO_BLK_T_FLUSH {
+                self.set_desc(1, self.hdr + 64, 1, DESC_F_WRITE, 0);
+            } else {
+                let w = if opcode == VIRTIO_BLK_T_OUT { 0 } else { DESC_F_WRITE };
+                self.set_desc(1, self.data, len as u32, DESC_F_NEXT | w, 2);
+                self.set_desc(2, self.hdr + 64, 1, DESC_F_WRITE, 0);
+            }
+            let slot = u64::from(self.avail_idx % QUEUE_SIZE);
+            core::ptr::write_volatile((avail + 4 + slot * 2) as *mut u16, 0);
+            fence(Ordering::SeqCst);
+            self.avail_idx = self.avail_idx.wrapping_add(1);
+            core::ptr::write_volatile((avail + 2) as *mut u16, self.avail_idx);
+            fence(Ordering::SeqCst);
+            mmio_w16(self.notify, 0);
+            let last = self.used_idx;
+            let idx = || core::ptr::read_volatile((used + 2) as *const u16);
+            if !crate::clock::wait_until(IO_TIMEOUT_MS, || idx() != last) {
+                return self.kill("virtio-blk timeout");
+            }
+            fence(Ordering::SeqCst);
+            let id = core::ptr::read_volatile((used + 4 + u64::from(last % QUEUE_SIZE) * 8) as *const u32);
+            if idx() != last.wrapping_add(1) || id != 0 {
+                return self.kill("virtio-blk bad completion");
+            }
+            self.used_idx = last.wrapping_add(1);
+            if core::ptr::read_volatile(status) != 0 {
+                return Err("virtio-blk request failed");
+            }
         }
         Ok(())
     }
 }
 
-unsafe fn write_hdr(opcode: u32, sector: u64) {
-    unsafe {
-        let p = (DEV.hdr_phys + DEV.hhdm) as *mut u8;
-        write_le32(p, 0, opcode);
-        write_le32(p, 4, 0);
-        write_le64(p, 8, sector);
-    }
-}
-
-unsafe fn write_status(v: u8) {
-    unsafe {
-        core::ptr::write_volatile((DEV.status_phys + DEV.hhdm) as *mut u8, v);
-    }
-}
-
-unsafe fn read_status() -> u8 {
-    unsafe { core::ptr::read_volatile((DEV.status_phys + DEV.hhdm) as *const u8) }
-}
-
-unsafe fn fill_rw_desc(opcode: u32, data_len: usize) -> u16 {
-    unsafe {
-        let data_write = opcode == VIRTIO_BLK_T_IN;
-        write_desc(0, DEV.hdr_phys, 16, DESC_F_NEXT, 1);
-        write_desc(
-            1,
-            DEV.data_phys,
-            data_len as u32,
-            DESC_F_NEXT | if data_write { DESC_F_WRITE } else { 0 },
-            2,
-        );
-        write_desc(2, DEV.status_phys, 1, DESC_F_WRITE, 0);
-        3
-    }
-}
-
-unsafe fn fill_flush_desc() -> u16 {
-    unsafe {
-        write_desc(0, DEV.hdr_phys, 16, DESC_F_NEXT, 1);
-        write_desc(1, DEV.status_phys, 1, DESC_F_WRITE, 0);
-        2
-    }
-}
-
-unsafe fn fill_id_desc() -> u16 {
-    unsafe {
-        write_desc(0, DEV.hdr_phys, 16, DESC_F_NEXT, 1);
-        write_desc(1, DEV.id_phys, 20, DESC_F_NEXT | DESC_F_WRITE, 2);
-        write_desc(2, DEV.status_phys, 1, DESC_F_WRITE, 0);
-        3
-    }
-}
-
-unsafe fn write_desc(i: u16, addr: u64, len: u32, flags: u16, next: u16) {
-    unsafe {
-        let p = (DEV.desc_phys + DEV.hhdm) as *mut u8;
-        let off = (i as usize) * 16;
-        write_le64(p, off, addr);
-        write_le32(p, off + 8, len);
-        write_le16(p, off + 12, flags);
-        write_le16(p, off + 14, next);
-    }
-}
-
-unsafe fn push_avail(head: u16) {
-    unsafe {
-        let p = (DEV.avail_phys + DEV.hhdm) as *mut u8;
-        let idx = read_le16(p, 2);
-        let slot = 4 + ((idx % DEV.qsz) as usize) * 2;
-        write_le16(p, slot, head);
-        fence(Ordering::SeqCst);
-        write_le16(p, 2, idx.wrapping_add(1));
-        fence(Ordering::SeqCst);
-    }
-}
-
-unsafe fn wait_used() -> Result<(), &'static str> {
-    unsafe {
-        let p = (DEV.used_phys + DEV.hhdm) as *const u8;
-        let mut spins = 0u32;
-        loop {
-            fence(Ordering::SeqCst);
-            let idx = read_le16(p, 2);
-            if idx != DEV.last_used {
-                DEV.last_used = idx;
-                return Ok(());
-            }
-            spins = spins.saturating_add(1);
-            if spins > SPIN_LIMIT {
-                return Err("virtio-blk timeout");
-            }
-            core::hint::spin_loop();
-        }
-    }
-}
-
-unsafe fn notify() {
-    unsafe {
-        match DEV.cfg {
-            Cfg::Legacy { iobase, .. } => {
-                outw(iobase + 16, 0);
-            }
-            Cfg::Modern {
-                common,
-                notify,
-                notify_mult,
-                ..
-            } => {
-                let off = mmio_r16(common + 0x1e) as u64;
-                let addr = notify + off * (notify_mult as u64);
-                mmio_w16(addr, 0);
-            }
-            Cfg::None => {}
-        }
-    }
-}
-
-fn find_function(vendor: u16, device: u16) -> Option<(u8, u8, u8)> {
+fn find_one() -> Result<(u8, u8), &'static str> {
+    let mut found = None;
     for dev in 0..32u8 {
-        let header = pci_r32(0, dev, 0, 0x0c);
-        let multi = ((header >> 16) & 0x80) != 0;
-        let funcs = if multi { 8 } else { 1 };
-        for func in 0..funcs {
-            let id = pci_r32(0, dev, func, 0x00);
-            let v = (id & 0xffff) as u16;
-            if v == 0xffff {
-                continue;
-            }
-            let d = (id >> 16) as u16;
-            if v == vendor && d == device && id_allowed(v, d) {
-                return Some((0, dev, func));
+        let multi = (pci_r32(0, dev, 0, 0x0c) >> 16) & 0x80 != 0;
+        for func in 0..if multi { 8 } else { 1 } {
+            let id = pci_r32(0, dev, func, 0);
+            if id_allowed(id as u16, (id >> 16) as u16) {
+                if found.is_some() {
+                    return Err("more than one virtio-blk device");
+                }
+                found = Some((dev, func));
             }
         }
     }
-    None
+    found.ok_or("no virtio-blk device")
 }
 
-fn enable_pci(bus: u8, dev: u8, func: u8) -> Result<(), &'static str> {
-    let cmd = pci_r16(bus, dev, func, 0x04);
-    pci_w16(bus, dev, func, 0x04, cmd | PCI_CMD_IO | PCI_CMD_MEM | PCI_CMD_BM);
-    let back = pci_r16(bus, dev, func, 0x04);
-    if back & PCI_CMD_BM == 0 {
-        return Err("virtio-blk bus master off");
-    }
-    Ok(())
-}
-
-fn setup_cfg(
-    devc: &mut Device,
-    bus: u8,
-    dev: u8,
-    func: u8,
-    device_id: u16,
-) -> Result<(), &'static str> {
-    if let Some(modern) = find_modern_caps(devc, bus, dev, func)? {
-        devc.cfg = modern;
-        devc.modern = true;
-        return Ok(());
-    }
-    if device_id != DEVICE_TRANSITIONAL {
+fn setup(d: &mut Device, dev: u8, func: u8) -> Result<(), &'static str> {
+    if pci_r16(0, dev, func, 0x06) & (1 << 4) == 0 {
         return Err("virtio-blk modern caps missing");
     }
-    let bar0 = pci_r32(bus, dev, func, 0x10);
-    if bar0 & 1 == 0 {
-        return Err("virtio-blk legacy bar is not i/o");
-    }
-    let iobase = (bar0 & 0xfffc) as u16;
-    if iobase == 0 {
-        return Err("virtio-blk legacy iobase");
-    }
-    let cfg_off = if has_msix(bus, dev, func) { 24 } else { 20 };
-    devc.cfg = Cfg::Legacy { iobase, cfg_off };
-    devc.modern = false;
-    Ok(())
-}
-
-fn find_modern_caps(
-    devc: &mut Device,
-    bus: u8,
-    dev: u8,
-    func: u8,
-) -> Result<Option<Cfg>, &'static str> {
-    let status = pci_r16(bus, dev, func, 0x06);
-    if status & (1 << 4) == 0 {
-        return Ok(None);
-    }
-    let mut ptr = (pci_r32(bus, dev, func, 0x34) & 0xff) as u8;
-    let mut common = 0u64;
-    let mut notify = 0u64;
-    let mut notify_mult = 0u32;
-    let mut isr = 0u64;
-    let mut device = 0u64;
-    let mut hops = 0u8;
-    while ptr >= 0x40 && hops < 48 {
+    let mut ptr = (pci_r32(0, dev, func, 0x34) & 0xfc) as u8;
+    let (mut notify, mut notify_len, mut mult, mut device) = (0u64, 0u32, 0u32, 0u64);
+    let mut hops = 0;
+    while ptr >= 0x40 && ptr <= 0xec && hops < 48 {
         hops += 1;
-        let cap = pci_r32(bus, dev, func, ptr);
-        let id = (cap & 0xff) as u8;
-        let next = ((cap >> 8) & 0xff) as u8;
-        if id == 0x09 {
-            let cfg_type = ((cap >> 24) & 0xff) as u8;
-            let bar = pci_r8(bus, dev, func, ptr + 4);
-            let offset = pci_r32(bus, dev, func, ptr + 8);
-            let length = pci_r32(bus, dev, func, ptr + 12);
-            if length == 0 {
-                ptr = next;
-                continue;
-            }
-            let base = map_bar(devc, bus, dev, func, bar, offset, length)?;
-            match cfg_type {
-                VIRTIO_PCI_CAP_COMMON => common = base,
-                VIRTIO_PCI_CAP_NOTIFY => {
-                    notify = base;
-                    notify_mult = pci_r32(bus, dev, func, ptr + 16);
+        let cap = pci_r32(0, dev, func, ptr);
+        if cap & 0xff == 0x09 {
+            let kind = (cap >> 24) as u8;
+            let bar = (pci_r32(0, dev, func, ptr + 4) & 0xff) as u8;
+            let offset = pci_r32(0, dev, func, ptr + 8);
+            let length = pci_r32(0, dev, func, ptr + 12);
+            match kind {
+                1 if d.common == 0 && length >= 0x38 => d.common = map_bar(d.hhdm, dev, func, bar, offset, length)?,
+                2 if notify == 0 && length >= 2 => {
+                    notify = map_bar(d.hhdm, dev, func, bar, offset, length)?;
+                    notify_len = length;
+                    mult = pci_r32(0, dev, func, ptr + 16);
                 }
-                VIRTIO_PCI_CAP_ISR => isr = base,
-                VIRTIO_PCI_CAP_DEVICE => device = base,
+                4 if device == 0 && length >= 8 => device = map_bar(d.hhdm, dev, func, bar, offset, length)?,
                 _ => {}
             }
         }
-        if next == 0 || next == ptr {
-            break;
-        }
-        ptr = next;
+        ptr = ((cap >> 8) & 0xfc) as u8;
     }
-    if common != 0 && notify != 0 && isr != 0 && device != 0 {
-        Ok(Some(Cfg::Modern {
-            common,
-            notify,
-            notify_mult,
-            isr,
-            device,
-        }))
-    } else {
-        Ok(None)
+    if d.common == 0 || notify == 0 || device == 0 {
+        return Err("virtio-blk modern caps missing");
     }
+    let c = d.common;
+    mmio_w8(c + 0x14, 0);
+    if !crate::clock::wait_until(1000, || mmio_r8(c + 0x14) == 0) {
+        return Err("virtio-blk reset timeout");
+    }
+    mmio_w8(c + 0x14, STATUS_ACK);
+    mmio_w8(c + 0x14, STATUS_ACK | STATUS_DRIVER);
+    mmio_w32(c, 0);
+    let lo = mmio_r32(c + 4);
+    mmio_w32(c, 1);
+    let hi = mmio_r32(c + 4);
+    if hi & VIRTIO_F_VERSION_1_HI == 0 {
+        return Err("virtio-blk VERSION_1 missing");
+    }
+    d.flush_ok = lo & VIRTIO_BLK_F_FLUSH != 0 && lo & VIRTIO_BLK_F_RO == 0;
+    mmio_w32(c + 8, 0);
+    mmio_w32(c + 0x0c, lo & (VIRTIO_BLK_F_FLUSH | VIRTIO_BLK_F_RO));
+    mmio_w32(c + 8, 1);
+    mmio_w32(c + 0x0c, VIRTIO_F_VERSION_1_HI);
+    let st = STATUS_ACK | STATUS_DRIVER | STATUS_FEATURES_OK;
+    mmio_w8(c + 0x14, st);
+    if mmio_r8(c + 0x14) & STATUS_FEATURES_OK == 0 {
+        return Err("virtio-blk FEATURES_OK rejected");
+    }
+    d.capacity = u64::from(mmio_r32(device)) | (u64::from(mmio_r32(device + 4)) << 32);
+    if d.capacity == 0 {
+        return Err("virtio-blk capacity 0");
+    }
+    d.desc = take_pt_frame(d.hhdm)?;
+    d.avail = take_pt_frame(d.hhdm)?;
+    d.used = take_pt_frame(d.hhdm)?;
+    d.hdr = take_pt_frame(d.hhdm)?;
+    d.data = take_pt_frame(d.hhdm)?;
+    mmio_w16(c + 0x16, 0);
+    if mmio_r16(c + 0x18) < QUEUE_SIZE {
+        return Err("virtio-blk queue too small");
+    }
+    mmio_w16(c + 0x18, QUEUE_SIZE);
+    mmio_w16(c + 0x1a, 0xffff);
+    for (off, v) in [(0x20, d.desc), (0x28, d.avail), (0x30, d.used)] {
+        mmio_w32(c + off, v as u32);
+        mmio_w32(c + off + 4, (v >> 32) as u32);
+    }
+    let off = u64::from(mmio_r16(c + 0x1e)) * u64::from(mult);
+    if off + 2 > u64::from(notify_len) {
+        return Err("virtio-blk notify offset");
+    }
+    d.notify = notify + off;
+    // No used-buffer interrupts. The driver polls.
+    unsafe { core::ptr::write_volatile((d.avail + d.hhdm) as *mut u16, 1) };
+    mmio_w16(c + 0x1c, 1);
+    mmio_w8(c + 0x14, st | STATUS_DRIVER_OK);
+    d.bound = true;
+    Ok(())
 }
 
-fn map_bar(
-    devc: &mut Device,
-    bus: u8,
-    pci_dev: u8,
-    func: u8,
-    bar: u8,
-    offset: u32,
-    length: u32,
-) -> Result<u64, &'static str> {
-    if bar > 5 {
-        return Err("virtio-blk bar index");
+fn map_bar(hhdm: u64, dev: u8, func: u8, bar: u8, offset: u32, length: u32) -> Result<u64, &'static str> {
+    if bar > 5 || length > MAX_BAR_MAP {
+        return Err("virtio-blk bar rejected");
     }
-    let bar_off = 0x10 + bar * 4;
-    let raw = pci_r32(bus, pci_dev, func, bar_off);
+    let reg = 0x10 + bar * 4;
+    let raw = pci_r32(0, dev, func, reg);
     if raw & 1 != 0 {
         return Err("virtio-blk modern bar is i/o");
     }
-    let mut phys = (raw & 0xffff_fff0) as u64;
+    let mut phys = u64::from(raw & 0xffff_fff0);
     if raw & 0x6 == 0x4 {
-        let hi = pci_r32(bus, pci_dev, func, bar_off + 4);
-        phys |= (hi as u64) << 32;
+        if bar == 5 {
+            return Err("virtio-blk bar rejected");
+        }
+        phys |= u64::from(pci_r32(0, dev, func, reg + 4)) << 32;
     }
-    if phys == 0 {
-        return Err("virtio-blk bar empty");
+    if phys == 0 || phys >= (1 << 46) {
+        return Err("virtio-blk bar address");
     }
-    let start = phys.wrapping_add(offset as u64);
-    let end = start
-        .checked_add(length as u64)
-        .ok_or("virtio-blk bar length")?;
+    let start = phys + u64::from(offset);
+    let end = start + u64::from(length);
     let mut page = start & !(PAGE - 1);
     while page < end {
-        map_mmio(devc.hhdm, page)?;
-        page = page.wrapping_add(PAGE);
-        if page < PAGE {
-            break;
-        }
+        map_mmio(hhdm, page)?;
+        page += PAGE;
     }
-    Ok(devc.hhdm.wrapping_add(start))
+    Ok(hhdm + start)
 }
 
 fn map_mmio(hhdm: u64, phys: u64) -> Result<(), &'static str> {
@@ -625,6 +457,10 @@ fn map_mmio(hhdm: u64, phys: u64) -> Result<(), &'static str> {
     }
     let index = ((virt >> 12) & 0x1ff) as usize;
     unsafe {
+        let old = core::ptr::read_volatile(entry(table, index, hhdm));
+        if old & PRESENT != 0 && old & PCD == 0 {
+            return Err("virtio-blk bar overlaps ram");
+        }
         core::ptr::write_volatile(entry(table, index, hhdm), (phys & ADDR) | MMIO);
         core::arch::asm!("invlpg [{addr}]", addr = in(reg) virt, options(nostack, preserves_flags));
     }
@@ -649,251 +485,6 @@ fn read_cr3() -> u64 {
         core::arch::asm!("mov {value}, cr3", value = out(reg) value, options(nomem, nostack, preserves_flags));
     }
     value
-}
-
-fn negotiate(devc: &mut Device) -> Result<(), &'static str> {
-    set_status(devc, 0);
-    set_status(devc, STATUS_ACK);
-    set_status(devc, STATUS_ACK | STATUS_DRIVER);
-    let (feat_lo, feat_hi) = read_features(devc);
-    let mut want_lo = 0u32;
-    let mut want_hi = 0u32;
-    if feat_lo & VIRTIO_BLK_F_FLUSH != 0 {
-        want_lo |= VIRTIO_BLK_F_FLUSH;
-        devc.flush_ok = true;
-    } else {
-        devc.flush_ok = false;
-    }
-    if devc.modern {
-        if feat_hi & VIRTIO_F_VERSION_1_HI == 0 {
-            set_status(devc, STATUS_FAILED);
-            return Err("virtio-blk VERSION_1 missing");
-        }
-        want_hi |= VIRTIO_F_VERSION_1_HI;
-    }
-    write_features(devc, want_lo, want_hi);
-    if devc.modern {
-        set_status(
-            devc,
-            STATUS_ACK | STATUS_DRIVER | STATUS_FEATURES_OK,
-        );
-        if get_status(devc) & STATUS_FEATURES_OK == 0 {
-            set_status(devc, STATUS_FAILED);
-            return Err("virtio-blk FEATURES_OK rejected");
-        }
-    }
-    devc.capacity = read_capacity(devc);
-    Ok(())
-}
-
-fn alloc_rings(devc: &mut Device) -> Result<(), &'static str> {
-    devc.desc_phys = alloc_frame_phys(devc.hhdm)?;
-    devc.avail_phys = alloc_frame_phys(devc.hhdm)?;
-    devc.used_phys = alloc_frame_phys(devc.hhdm)?;
-    devc.hdr_phys = alloc_frame_phys(devc.hhdm)?;
-    devc.data_phys = alloc_frame_phys(devc.hhdm)?;
-    devc.status_phys = alloc_frame_phys(devc.hhdm)?;
-    devc.id_phys = alloc_frame_phys(devc.hhdm)?;
-    Ok(())
-}
-
-fn alloc_frame_phys(hhdm: u64) -> Result<u64, &'static str> {
-    let virt = heap::alloc().ok_or("out of virtio-blk frames")? as u64;
-    if virt < hhdm {
-        return Err("virtio-blk frame");
-    }
-    Ok(virt - hhdm)
-}
-
-fn setup_queue(devc: &mut Device) -> Result<(), &'static str> {
-    match devc.cfg {
-        Cfg::Legacy { iobase, .. } => {
-            unsafe {
-                outw(iobase + 14, 0);
-            }
-            let device_qsz = unsafe { inw(iobase + 12) };
-            if device_qsz == 0 {
-                return Err("virtio-blk queue size 0");
-            }
-            if device_qsz as u64 * 16 > PAGE {
-                return Err("virtio-blk legacy queue too large");
-            }
-            let desc_bytes = 16 * device_qsz as u64;
-            let avail_off = desc_bytes;
-            let used_off = align_up(avail_off + 6 + 2 * device_qsz as u64, PAGE);
-            let span = used_off + 6 + 8 * device_qsz as u64;
-            if span > 4 * PAGE {
-                return Err("virtio-blk legacy ring span");
-            }
-            if !legacy_rings_contiguous(devc) {
-                relocate_legacy_rings(devc)?;
-            }
-            let base = devc.desc_phys;
-            devc.avail_phys = base + avail_off;
-            devc.used_phys = base + used_off;
-            unsafe {
-                outl(iobase + 8, (base >> 12) as u32);
-            }
-            devc.qsz = device_qsz;
-            zero_legacy_rings(devc);
-            Ok(())
-        }
-        Cfg::Modern { common, .. } => {
-            mmio_w16(common + 0x16, 0);
-            let qsz = mmio_r16(common + 0x18);
-            if qsz == 0 {
-                return Err("virtio-blk queue size 0");
-            }
-            let use_sz = core::cmp::min(qsz, QUEUE_MAX);
-            mmio_w16(common + 0x18, use_sz);
-            mmio_w64(common + 0x20, devc.desc_phys);
-            mmio_w64(common + 0x28, devc.avail_phys);
-            mmio_w64(common + 0x30, devc.used_phys);
-            mmio_w16(common + 0x1c, 1);
-            devc.qsz = use_sz;
-            zero_rings(devc);
-            Ok(())
-        }
-        Cfg::None => Err("virtio-blk cfg missing"),
-    }
-}
-
-fn legacy_rings_contiguous(devc: &Device) -> bool {
-    devc.avail_phys == devc.desc_phys + PAGE
-        && devc.used_phys == devc.desc_phys + 2 * PAGE
-}
-
-fn relocate_legacy_rings(devc: &mut Device) -> Result<(), &'static str> {
-    let mut frames = [0u64; 32];
-    let mut n = 0usize;
-    while n < frames.len() {
-        frames[n] = alloc_frame_phys(devc.hhdm)?;
-        n += 1;
-        if n >= 4 {
-            for i in 0..=n - 4 {
-                if frames[i + 1] == frames[i] + PAGE
-                    && frames[i + 2] == frames[i] + 2 * PAGE
-                    && frames[i + 3] == frames[i] + 3 * PAGE
-                {
-                    devc.desc_phys = frames[i];
-                    devc.avail_phys = frames[i] + PAGE;
-                    devc.used_phys = frames[i] + 2 * PAGE;
-                    return Ok(());
-                }
-            }
-        }
-    }
-    Err("virtio-blk legacy contiguous rings")
-}
-
-fn align_up(v: u64, a: u64) -> u64 {
-    (v + a - 1) & !(a - 1)
-}
-
-fn zero_rings(devc: &Device) {
-    unsafe {
-        core::ptr::write_bytes((devc.desc_phys + devc.hhdm) as *mut u8, 0, PAGE as usize);
-        core::ptr::write_bytes((devc.avail_phys + devc.hhdm) as *mut u8, 0, PAGE as usize);
-        core::ptr::write_bytes((devc.used_phys + devc.hhdm) as *mut u8, 0, PAGE as usize);
-    }
-}
-
-fn zero_legacy_rings(devc: &Device) {
-    unsafe {
-        core::ptr::write_bytes((devc.desc_phys + devc.hhdm) as *mut u8, 0, (3 * PAGE) as usize);
-    }
-}
-
-fn driver_ok(devc: &mut Device) -> Result<(), &'static str> {
-    let mut st = STATUS_ACK | STATUS_DRIVER | STATUS_DRIVER_OK;
-    if devc.modern {
-        st |= STATUS_FEATURES_OK;
-    }
-    set_status(devc, st);
-    devc.bound = true;
-    devc.last_used = 0;
-    Ok(())
-}
-
-fn set_status(devc: &Device, value: u8) {
-    match devc.cfg {
-        Cfg::Legacy { iobase, .. } => unsafe {
-            outb(iobase + 18, value);
-        },
-        Cfg::Modern { common, .. } => mmio_w8(common + 0x14, value),
-        Cfg::None => {}
-    }
-}
-
-fn get_status(devc: &Device) -> u8 {
-    match devc.cfg {
-        Cfg::Legacy { iobase, .. } => unsafe { inb(iobase + 18) },
-        Cfg::Modern { common, .. } => mmio_r8(common + 0x14),
-        Cfg::None => 0,
-    }
-}
-
-fn read_features(devc: &Device) -> (u32, u32) {
-    match devc.cfg {
-        Cfg::Legacy { iobase, .. } => unsafe { (inl(iobase), 0) },
-        Cfg::Modern { common, .. } => {
-            mmio_w32(common, 0);
-            let lo = mmio_r32(common + 4);
-            mmio_w32(common, 1);
-            let hi = mmio_r32(common + 4);
-            (lo, hi)
-        }
-        Cfg::None => (0, 0),
-    }
-}
-
-fn write_features(devc: &Device, lo: u32, hi: u32) {
-    match devc.cfg {
-        Cfg::Legacy { iobase, .. } => unsafe {
-            outl(iobase + 4, lo);
-        },
-        Cfg::Modern { common, .. } => {
-            mmio_w32(common + 8, 0);
-            mmio_w32(common + 0x0c, lo);
-            mmio_w32(common + 8, 1);
-            mmio_w32(common + 0x0c, hi);
-        }
-        Cfg::None => {}
-    }
-}
-
-fn read_capacity(devc: &Device) -> u64 {
-    match devc.cfg {
-        Cfg::Legacy { iobase, cfg_off } => unsafe {
-            let lo = inl(iobase + cfg_off) as u64;
-            let hi = inl(iobase + cfg_off + 4) as u64;
-            lo | (hi << 32)
-        },
-        Cfg::Modern { device, .. } => mmio_r64(device),
-        Cfg::None => 0,
-    }
-}
-
-fn has_msix(bus: u8, dev: u8, func: u8) -> bool {
-    let status = pci_r16(bus, dev, func, 0x06);
-    if status & (1 << 4) == 0 {
-        return false;
-    }
-    let mut ptr = (pci_r32(bus, dev, func, 0x34) & 0xff) as u8;
-    let mut hops = 0u8;
-    while ptr >= 0x40 && hops < 48 {
-        hops += 1;
-        let cap = pci_r32(bus, dev, func, ptr);
-        if (cap & 0xff) as u8 == 0x11 {
-            return true;
-        }
-        let next = ((cap >> 8) & 0xff) as u8;
-        if next == 0 || next == ptr {
-            break;
-        }
-        ptr = next;
-    }
-    false
 }
 
 fn pci_r32(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
@@ -946,44 +537,4 @@ fn mmio_r32(addr: u64) -> u32 {
 }
 fn mmio_w32(addr: u64, v: u32) {
     unsafe { core::ptr::write_volatile(addr as *mut u32, v) }
-}
-fn mmio_r64(addr: u64) -> u64 {
-    unsafe { core::ptr::read_volatile(addr as *const u64) }
-}
-fn mmio_w64(addr: u64, v: u64) {
-    unsafe { core::ptr::write_volatile(addr as *mut u64, v) }
-}
-
-unsafe fn write_le16(base: *mut u8, off: usize, v: u16) {
-    unsafe {
-        core::ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), base.add(off), 2);
-    }
-}
-unsafe fn write_le32(base: *mut u8, off: usize, v: u32) {
-    unsafe {
-        core::ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), base.add(off), 4);
-    }
-}
-unsafe fn write_le64(base: *mut u8, off: usize, v: u64) {
-    unsafe {
-        core::ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), base.add(off), 8);
-    }
-}
-unsafe fn read_le16(base: *const u8, off: usize) -> u16 {
-    unsafe {
-        let mut b = [0u8; 2];
-        core::ptr::copy_nonoverlapping(base.add(off), b.as_mut_ptr(), 2);
-        u16::from_le_bytes(b)
-    }
-}
-
-unsafe fn copy_to_phys(phys: u64, hhdm: u64, src: &[u8]) {
-    unsafe {
-        core::ptr::copy_nonoverlapping(src.as_ptr(), (phys + hhdm) as *mut u8, src.len());
-    }
-}
-unsafe fn copy_from_phys(phys: u64, hhdm: u64, dst: &mut [u8]) {
-    unsafe {
-        core::ptr::copy_nonoverlapping((phys + hhdm) as *const u8, dst.as_mut_ptr(), dst.len());
-    }
 }

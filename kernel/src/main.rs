@@ -9,17 +9,20 @@ mod agent;
 mod ap;
 mod approval;
 mod audit;
+#[cfg(feature = "qemu")]
+mod awktest;
 mod avx;
 mod band;
 mod blk;
 mod broker;
 mod canary;
 mod cap;
+mod clock;
 mod cpu;
 mod gdt;
 mod heap;
 mod idt;
-mod input;
+use approval::input;
 mod killswitch;
 mod limine_req;
 mod mp;
@@ -27,14 +30,17 @@ mod paging;
 mod pci;
 mod receipt;
 mod sched;
-mod sha256;
+mod sha512;
 mod store;
+mod supervisor;
+mod sync;
 mod syscall;
 mod uaccess;
 mod uaddr;
 mod uart;
 mod utest;
 mod virtio_blk;
+#[cfg(feature = "qemu")]
 mod w2exit;
 mod write_guard;
 mod x86;
@@ -42,7 +48,7 @@ mod xsave;
 
 use core::panic::PanicInfo;
 
-const KERNEL_STACK_BYTES: u64 = 16 * 1024;
+const KERNEL_STACK_BYTES: u64 = 64 * 1024;
 
 unsafe extern "C" {
     static kernel_guard_kernel: [u8; 0];
@@ -58,7 +64,7 @@ const EXIT_OK: u32 = 0x10;
 const EXIT_FAIL: u32 = 0x11;
 
 /// Limine enters here on its own stack. Leave that stack before any Rust
-/// frame is built, and run the kernel on the guarded 16 KiB stack.
+/// frame is built, and run the kernel on the guarded 64 KiB stack.
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
@@ -150,6 +156,14 @@ extern "C" fn kernel_main() -> ! {
         x86::debug_exit(EXIT_FAIL);
     }
 
+    // Shootdown waits need a deadline before the first thread exists.
+    if let Err(err) = clock::init() {
+        uart::com1_log("perelandra: clock ");
+        uart::com1_log(err);
+        uart::com1_log("\n");
+        x86::debug_exit(EXIT_FAIL);
+    }
+
     if let Err(err) = sched::init() {
         uart::com1_log("perelandra: sched ");
         uart::com1_log(err);
@@ -197,6 +211,13 @@ extern "C" fn kernel_main() -> ! {
         x86::debug_exit(EXIT_FAIL);
     }
 
+    if let Err(err) = wave3_boot() {
+        uart::com1_log("perelandra: wave3 ");
+        uart::com1_log(err);
+        uart::com1_log("\n");
+        x86::debug_exit(EXIT_FAIL);
+    }
+
     if limine_req::base_revision_supported() {
         uart::com1_log("perelandra: limine base revision 6\n");
         x86::debug_exit(EXIT_OK);
@@ -212,8 +233,18 @@ fn panic(_info: &PanicInfo) -> ! {
     x86::debug_exit(EXIT_FAIL);
 }
 
+/// Storage and agent services. The QEMU build then runs the boot tests.
+fn wave3_boot() -> Result<(), &'static str> {
+    supervisor::init()?;
+    #[cfg(feature = "qemu")]
+    awktest::run()?;
+    Ok(())
+}
+
 /// Skylake boot path: AVX2/XSAVE across a scheduler restore, then ring-3 utest.
 fn wave2_boot() -> Result<(), &'static str> {
+    // The other CPUs must answer shootdowns before the first thread.
+    sched::start_aps()?;
     avx_thread_switch()?;
     utest::run()?;
     uart::com1_log("perelandra: ring-3 SYS_CAP_INVOKE ok\n");

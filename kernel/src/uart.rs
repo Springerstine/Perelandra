@@ -4,15 +4,15 @@
 //!
 //! COM1 (`0x3F8`) and COM2 (`0x2F8`) are programmed only when the `qemu`
 //! feature is on. That feature is the QEMU q35 build. It is not a PCIe
-//! serial driver, it does not record a card id, and it does not build the
-//! day-30 guest image, so it does not close C-1, T-3, or R-13.
+//! serial driver.
 //!
 //! COM1 is the log. Its payload is escaped so a later kill sequence cannot
 //! be produced by ordinary log text: printable ASCII passes through, `\`
 //! becomes `\\`, and every other byte becomes `\xHH`. A newline is still a
 //! CR LF. COM2 is the port a QEMU host bridge may use later. This slice does
 //! not speak that protocol. Both ports leave the interrupt enable register
-//! at 0 and never read the receive buffer.
+//! at 0. Only the QEMU build polls the COM1 receive buffer, for the kill
+//! byte sequence. Serial input never approves an action.
 //!
 //! COM1 lock contract (P9-1, DA-PER9-2): every COM1 record from every CPU
 //! is written while the lock is held. The lock is not recursive across
@@ -127,6 +127,44 @@ pub fn com1_hex_u64(value: u64) {
     finish_write(false);
 }
 
+/// Lower-case hex bytes with no prefix.
+pub fn com1_hex(bytes: &[u8]) {
+    begin_write();
+    for &b in bytes {
+        put(COM1_BASE, hex(b >> 4));
+        put(COM1_BASE, hex(b & 0x0f));
+    }
+    finish_write(false);
+}
+
+/// Guest text on one line. Printable ASCII passes through, `\` becomes
+/// `\\`, and every other byte, newline included, becomes `\xHH`.
+pub fn com1_text(bytes: &[u8]) {
+    begin_write();
+    for &b in bytes {
+        if b == b'\\' {
+            put(COM1_BASE, b'\\');
+            put(COM1_BASE, b'\\');
+        } else if (0x20..=0x7e).contains(&b) {
+            put(COM1_BASE, b);
+        } else {
+            for c in [b'\\', b'x', hex(b >> 4), hex(b & 0x0f)] {
+                put(COM1_BASE, c);
+            }
+        }
+    }
+    finish_write(false);
+}
+
+/// One received COM1 byte. Exists only in the QEMU build.
+#[cfg(feature = "qemu")]
+pub fn com1_rx() -> Option<u8> {
+    unsafe {
+        let lsr = inb(COM1_BASE + 5);
+        if lsr != 0xff && lsr & 1 != 0 { Some(inb(COM1_BASE)) } else { None }
+    }
+}
+
 /// One COM1 line for a CPU. The lock covers the whole line so two CPUs
 /// do not split it.
 pub fn com1_cpu_report(index: u64, lapic: u32, bsp: bool) {
@@ -174,7 +212,7 @@ fn finish_write(ended_nl: bool) {
 
 fn this_owner() -> u32 {
     // CPUID.01H:EBX[31:24] is the initial APIC id. That identity is stable
-    // before the LAPIC is mapped, and it is unique for the month-1 CPU cut.
+    // before the LAPIC is mapped, and it is unique for the CPUs this kernel supports.
     let ebx: u32;
     unsafe {
         core::arch::asm!(
@@ -207,7 +245,7 @@ fn acquire_owner() {
             COM1_OWNER.store(me, Ordering::Release);
             return;
         }
-        core::hint::spin_loop();
+        crate::sync::spin_wait();
     }
 }
 

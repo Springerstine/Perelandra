@@ -2,15 +2,14 @@
 
 //! Fault-safe user copy.
 //!
-//! Copy-in/copy-out is the only kernel access to user memory (T-09). A
+//! Copy-in/copy-out is the only kernel access to user memory. A
 //! bad user pointer must not panic the kernel. The recovery table names
 //! the instruction pointer of each live copy. A #PF (vector 14) or #GP
 //! (vector 13) whose RIP hits a live slot rewrites the resume path so
 //! the copy returns [`ERR_FAULT`]. Any other fault stays fatal.
 //!
-//! `kernel_main` calls [`init`]. IDT wiring of [`recover_fault`] is an
-//! integrator request; this worker must not edit `kernel/src/idt.rs`.
-//! Syscall dispatch already copies through these helpers.
+//! `kernel_main` calls [`init`]. The IDT handler calls [`recover_fault`].
+//! Syscall dispatch copies through these helpers.
 
 #![allow(dead_code)]
 
@@ -24,7 +23,7 @@ pub const VECTOR_GP: u8 = 13;
 /// #PF. An unmapped or protected user page raises this.
 pub const VECTOR_PF: u8 = 14;
 
-/// Frozen recovery-table size. One slot per CPU is enough for month 1
+/// Frozen recovery-table size. One slot per CPU is enough
 /// because a copy runs with the recovery slot installed on that CPU.
 pub const RECOVERY_SLOTS: usize = crate::cpu::MAX_CPUS;
 

@@ -26,7 +26,7 @@ use crate::limine_req::MpCpu;
 pub const MAX_CPUS: usize = 8;
 
 /// Kernel stack bytes. Same size as the BSP stack `_start` switches onto.
-pub const KERNEL_STACK_BYTES: u64 = 16 * 1024;
+pub const KERNEL_STACK_BYTES: u64 = 64 * 1024;
 
 /// IST stack bytes. Same size as the BSP double-fault, NMI, and #MC stacks.
 pub const IST_STACK_BYTES: u64 = 4096;
@@ -37,7 +37,7 @@ pub const STACK_GUARD_BYTES: u64 = 4096;
 /// x87 | SSE | AVX. Bit 2 requires bits 0 and 1. Same value the BSP writes.
 pub const XCR0_AVX: u64 = 0b111;
 
-/// Local APIC MMIO base. Never mapped in ring 3 (architect R-11).
+/// Local APIC MMIO base. Never mapped in ring 3.
 pub const LAPIC_MMIO_BASE: u64 = 0xfee0_0000;
 
 /// LAPIC register offsets used by the P9-1 timer contract.
@@ -193,6 +193,11 @@ pub fn bring_up_bsp(index: usize) -> Result<PerCpu, &'static str> {
     arm_lapic_timer(index)?;
     mark_ready(index);
     get(index).ok_or("bsp slot")
+}
+
+/// CR3 of the kernel address space.
+pub fn kernel_cr3() -> u64 {
+    smp::kernel_cr3()
 }
 
 /// Index of the CPU that is running, from its LAPIC id.

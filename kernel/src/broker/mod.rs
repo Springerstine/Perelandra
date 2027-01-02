@@ -1,45 +1,48 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Tool-broker syscall ABI.
+//! Tool broker.
 //!
 //! Every tool call goes through the broker: cap check, then policy, then
-//! for a risky action the approval gate, then the action, then an audit
-//! record with a cap receipt.
+//! for a risky action a dry-run preview and the approval gate, then the
+//! action, then an audit record with a cap receipt.
 //!
-//! Frozen syscall (integrator wires `kernel/src/syscall/mod.rs`):
-//! - `rax` = [`SYS_BROKER`] (10)
-//! - `rdi` = cap slot index
-//! - `rsi` = cap generation
-//! - `rdx` = user pointer to [`BrokerCall`]
-//! - `r10` = byte length of that record
-//! Handle packing matches `SYS_CAP_INVOKE`. The broker endpoint cap needs
-//! send-request rights. There is no ambient path.
+//! `SYS_BROKER` (10): rdi/rsi = broker cap, rdx = [`BrokerCall`],
+//! r10 = 64, r8 = arguments, r9 = [`BrokerResult`].
 //!
-//! `kernel_main` does not call this module.
+//! File tools take `path_len (u8) || path || content`. A risky call
+//! returns [`STATUS_NEED_APPROVAL`]. The agent repeats the same call
+//! after the human decides.
 
 #![allow(dead_code)]
 
-use crate::audit::{self, AuditKind, AuditRecord, FLAG_DENIED, FLAG_NEED_APPROVAL};
-use crate::cap::{self, CapHandle, CapKind, RIGHT_READ};
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use crate::agent::{self, AgentCap};
+use crate::approval::{self, Purpose, Status};
+use crate::audit::{self, AuditKind, AuditRecord, FLAG_DENIED, FLAG_NEED_APPROVAL, reason};
+use crate::canary;
+use crate::cap::CapHandle;
 use crate::receipt::{self, CapReceipt};
-use crate::sha256::{self, DIGEST_LEN};
-use crate::syscall::{ERR_BADCAP, ERR_INVAL};
+use crate::sha512::{DIGEST_LEN, Digest, Sha512};
+use crate::store::{self, Change, Op, Preview};
+use crate::sync::SpinLock;
+use crate::syscall::{ERR_BADCAP, ERR_FAULT, ERR_INVAL, copy_from_user, copy_to_user};
+use crate::uart::{com1_dec, com1_hex, com1_log, com1_text};
 
-/// Next unused syscall number after `SYS_CLOCK_GETTIME` (9).
-pub const SYS_BROKER: u64 = 10;
-
-/// Maximum tool-name bytes.
 pub const TOOL_NAME_MAX: usize = 32;
+pub const ARG_MAX: usize = 1 + store::PATH_MAX + store::CONTENT_MAX;
+pub const OUT_MAX: usize = store::CONTENT_MAX;
 
-/// Maximum argument bytes copied in from ring 3.
-pub const ARG_MAX: usize = 16384;
-
-/// Broker status: action frozen and waiting for a keyboard approval.
+pub const STATUS_OK: u64 = 0;
 pub const STATUS_NEED_APPROVAL: u64 = 1;
-/// Broker status: policy, approval, canary, or kill switch denied the call.
 pub const STATUS_DENIED: u64 = 2;
+pub const REASON_CANARY: u64 = 100;
 
-/// One frozen tool call. Handles, never paths.
+/// Calls allowed per window, and denials logged per agent session.
+pub const RATE_CALLS: u32 = 128;
+pub const RATE_WINDOW_MS: u64 = 10_000;
+pub const DENY_BUDGET: u32 = 64;
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct BrokerCall {
@@ -53,372 +56,504 @@ pub struct BrokerCall {
     pub reserved: u32,
 }
 
-/// Result written back to the caller, including the cap receipt.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct BrokerResult {
     pub status: u64,
-    pub digest: [u8; DIGEST_LEN],
+    pub reason: u64,
+    pub version: u64,
+    pub out_len: u64,
+    pub digest: Digest,
     pub receipt: CapReceipt,
+    pub out: [u8; OUT_MAX],
 }
 
 const _: () = assert!(core::mem::size_of::<BrokerCall>() == 64);
+const _: () = assert!(core::mem::size_of::<BrokerResult>() == 176 + OUT_MAX);
 
+impl BrokerCall {
+    pub const fn empty() -> Self {
+        Self {
+            tool: [0; TOOL_NAME_MAX], tool_len: 0, object_index: 0, object_generation: 0,
+            object_version: 0, command_id: 0, arg_len: 0, reserved: 0,
+        }
+    }
+}
+
+impl BrokerResult {
+    pub const fn empty() -> Self {
+        Self {
+            status: STATUS_DENIED, reason: 0, version: 0, out_len: 0, digest: [0; DIGEST_LEN],
+            receipt: CapReceipt::empty(), out: [0; OUT_MAX],
+        }
+    }
+
+    pub fn output(&self) -> &[u8] {
+        &self.out[..core::cmp::min(self.out_len as usize, OUT_MAX)]
+    }
+
+    fn push(&mut self, b: &[u8]) -> bool {
+        let at = self.out_len as usize;
+        if at + b.len() > OUT_MAX {
+            return false;
+        }
+        self.out[at..at + b.len()].copy_from_slice(b);
+        self.out_len += b.len() as u64;
+        true
+    }
+}
+
+#[repr(u32)]
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ToolClass {
-    Read,
-    Risky,
-    Answer,
+enum Tool {
+    List = 1,
+    Read = 2,
+    Search = 3,
+    Preview = 4,
+    Write = 5,
+    Delete = 6,
+    Stats = 7,
+    Answer = 8,
 }
 
-fn deny_result(status: u64, digest: [u8; DIGEST_LEN]) -> BrokerResult {
-    BrokerResult {
-        status,
-        digest,
-        receipt: CapReceipt::empty(),
+const TOOLS: [(&[u8], Tool); 8] = [
+    (b"fs.list", Tool::List),
+    (b"fs.read", Tool::Read),
+    (b"fs.search", Tool::Search),
+    (b"fs.preview", Tool::Preview),
+    (b"fs.write", Tool::Write),
+    (b"fs.delete", Tool::Delete),
+    (b"sys.stats", Tool::Stats),
+    (b"answer", Tool::Answer),
+];
+
+/// Names that exist only for the human. Logged with their own reason.
+const HUMAN_ONLY: [&[u8]; 5] = [b"undo", b"fs.undo", b"fs.revert", b"approve", b"restart"];
+
+struct State {
+    last_command: u64,
+    /// Open risky call: command id and D. 0 means none.
+    open: u64,
+    open_digest: Digest,
+    window: u64,
+    calls: u32,
+    denials: u32,
+}
+
+const FRESH: State = State { last_command: 0, open: 0, open_digest: [0; DIGEST_LEN], window: 0, calls: 0, denials: 0 };
+
+static STATE: SpinLock<State> = SpinLock::new(FRESH);
+static BUSY: AtomicBool = AtomicBool::new(false);
+
+/// Forget the session. Called when an agent starts or stops.
+pub fn reset() {
+    approval::revoke_agent();
+    approval::settle();
+    *STATE.lock() = FRESH;
+}
+
+/// Command id of the open risky call, or 0.
+pub fn open_command() -> u64 {
+    STATE.lock().open
+}
+
+fn close() {
+    let mut s = STATE.lock();
+    s.open = 0;
+    s.open_digest = [0; DIGEST_LEN];
+}
+
+/// Syscall entry. `rax` is 0 when a result was written.
+pub fn syscall(h: CapHandle, call_ptr: u64, len: u64, args_ptr: u64, out_ptr: u64) -> u64 {
+    if len != 64 {
+        return ERR_INVAL;
+    }
+    let mut call = BrokerCall::empty();
+    // SAFETY: both types are plain integers and bytes, and the buffers
+    // have the given sizes.
+    if unsafe { copy_from_user((&raw mut call).cast(), call_ptr, 64) }.is_err() {
+        return ERR_FAULT;
+    }
+    let n = call.arg_len as usize;
+    if n > ARG_MAX {
+        return ERR_INVAL;
+    }
+    let mut args = [0u8; ARG_MAX];
+    if n > 0 && unsafe { copy_from_user(args.as_mut_ptr(), args_ptr, n) }.is_err() {
+        return ERR_FAULT;
+    }
+    let mut res = BrokerResult::empty();
+    let size = core::mem::size_of::<BrokerResult>();
+    // Prove the result buffer is writable before any action runs.
+    if unsafe { copy_to_user(out_ptr, (&raw const res).cast(), size) }.is_err() {
+        return ERR_FAULT;
+    }
+    submit(h, &call, &args[..n], &mut res);
+    if unsafe { copy_to_user(out_ptr, (&raw const res).cast(), size) }.is_err() {
+        return ERR_FAULT;
+    }
+    0
+}
+
+struct Ctx {
+    rec: AuditRecord,
+}
+
+impl Ctx {
+    fn log(&self, kind: AuditKind, flags: u32, detail: u64) -> Result<Digest, u64> {
+        let mut r = self.rec;
+        r.kind = kind as u32;
+        r.flags = flags;
+        r.detail = detail;
+        audit::append(&r).map_err(|_| reason::IO)
+    }
+
+    fn done(&self, res: &mut BrokerResult, hash: Digest) -> Result<(), u64> {
+        res.receipt = receipt::issue(self.rec.cap_slot, self.rec.cap_rights, self.rec.cap_generation, hash)
+            .map_err(|_| reason::IO)?;
+        res.digest = self.rec.digest;
+        res.status = STATUS_OK;
+        Ok(())
     }
 }
 
-fn tool_name(call: &BrokerCall) -> Result<&[u8], &'static str> {
-    let len = call.tool_len as usize;
-    if len == 0 || len > TOOL_NAME_MAX {
-        return Err("tool name length rejected");
+fn submit(h: CapHandle, call: &BrokerCall, args: &[u8], res: &mut BrokerResult) {
+    if !agent::caller_is_agent() {
+        res.reason = reason::NO_AGENT;
+        let _ = audit::event(AuditKind::MonitorVerdict, FLAG_DENIED, call.command_id, &[0; DIGEST_LEN], reason::NO_AGENT);
+        return;
     }
-    Ok(&call.tool[..len])
-}
-
-fn name_eq(name: &[u8], expect: &[u8]) -> bool {
-    name == expect
-}
-
-fn classify(name: &[u8]) -> Option<ToolClass> {
-    if name_eq(name, b"fs.list")
-        || name_eq(name, b"fs.read")
-        || name_eq(name, b"fs.search")
-        || name_eq(name, b"proc.list")
-        || name_eq(name, b"sys.stats")
-        || name_eq(name, b"mem.search")
-    {
-        Some(ToolClass::Read)
-    } else if name_eq(name, b"fs.write")
-        || name_eq(name, b"fs.delete")
-        || name_eq(name, b"fs.move")
-        || name_eq(name, b"proc.spawn")
-        || name_eq(name, b"mem.propose")
-    {
-        Some(ToolClass::Risky)
-    } else if name_eq(name, b"answer") {
-        Some(ToolClass::Answer)
-    } else {
-        None
+    if BUSY.swap(true, Ordering::AcqRel) {
+        res.reason = reason::BUSY;
+        return;
     }
-}
-
-fn needs_object(name: &[u8]) -> bool {
-    !(name_eq(name, b"proc.list")
-        || name_eq(name, b"sys.stats")
-        || name_eq(name, b"answer")
-        || name_eq(name, b"mem.search")
-        || name_eq(name, b"mem.propose"))
-}
-
-/// Canonical action bytes: tool, handles, version, command, args.
-pub fn canonical_digest(call: &BrokerCall, args: &[u8], out: &mut [u8; DIGEST_LEN]) -> Result<(), &'static str> {
-    let name = tool_name(call)?;
-    if args.len() > ARG_MAX || call.arg_len as usize != args.len() {
-        return Err("broker args rejected");
-    }
-    let mut hasher = sha256::Sha256::new();
-    hasher.update(name);
-    hasher.update(&call.object_index.to_le_bytes());
-    hasher.update(&call.object_generation.to_le_bytes());
-    hasher.update(&call.object_version.to_le_bytes());
-    hasher.update(&call.command_id.to_le_bytes());
-    hasher.update(&call.arg_len.to_le_bytes());
-    hasher.update(args);
-    hasher.finish(out);
-    Ok(())
-}
-
-fn check_broker_cap(broker: CapHandle) -> Result<cap::CapSlot, u64> {
-    match cap::lookup_installed(broker, RIGHT_READ) {
-        Ok(slot) if slot.kind == CapKind::Endpoint => Ok(slot),
-        _ => Err(ERR_BADCAP),
-    }
-}
-
-fn check_object_cap(call: &BrokerCall, name: &[u8]) -> Result<cap::CapSlot, u64> {
-    if !needs_object(name) {
-        return Ok(cap::CapSlot {
-            generation: call.object_generation,
-            rights: RIGHT_READ,
-            kind: CapKind::File,
-            object: 0,
-            epoch: 0,
-        });
-    }
-    let handle = CapHandle {
-        index: call.object_index,
-        generation: call.object_generation,
-    };
-    match cap::lookup_installed(handle, RIGHT_READ) {
-        Ok(slot) => {
-            if crate::agent::is_live() && !crate::agent::holds(handle) {
-                return Err(ERR_BADCAP);
+    let mut ctx = Ctx { rec: AuditRecord::new(AuditKind::ToolRequest) };
+    ctx.rec.command_id = call.command_id;
+    ctx.rec.cap_slot = h.index;
+    ctx.rec.cap_generation = h.generation;
+    ctx.rec.size = args.len() as u64;
+    if let Err(why) = pipeline(h, call, args, &mut ctx, res) {
+        *res = BrokerResult::empty();
+        res.reason = why;
+        res.digest = ctx.rec.digest;
+        if why == ERR_BADCAP {
+            res.status = ERR_BADCAP;
+        }
+        let code = if why == ERR_BADCAP { reason::BAD_CAP } else { why };
+        if why != reason::RATE && why != reason::KILLED {
+            let over = {
+                let mut s = STATE.lock();
+                s.denials += 1;
+                s.denials > DENY_BUDGET
+            };
+            if over {
+                // Too many denials. Stop the agent before it fills the log.
+                res.reason = reason::RATE;
+                agent::request_stop();
+            } else {
+                let kind = if why == REASON_CANARY { AuditKind::Canary } else { AuditKind::MonitorVerdict };
+                let _ = ctx.log(kind, FLAG_DENIED, code);
             }
-            Ok(slot)
         }
-        Err(_) => Err(ERR_BADCAP),
     }
+    BUSY.store(false, Ordering::Release);
 }
 
-fn audit_simple(
-    kind: AuditKind,
-    flags: u32,
-    call: &BrokerCall,
-    digest: [u8; DIGEST_LEN],
-    slot: u32,
-    generation: u32,
-    rights: u32,
-) -> Result<[u8; DIGEST_LEN], &'static str> {
-    let mut record = AuditRecord::empty();
-    record.kind = kind as u32;
-    record.flags = flags;
-    record.command_id = call.command_id;
-    record.digest = digest;
-    record.cap_slot = slot;
-    record.cap_generation = generation;
-    record.cap_rights = rights;
-    audit::append(&record)
-}
-
-fn finish_ok(
-    broker: CapHandle,
-    slot: cap::CapSlot,
-    call: &BrokerCall,
-    digest: [u8; DIGEST_LEN],
-    kind: AuditKind,
-) -> BrokerResult {
-    let hash = match audit_simple(
-        kind,
-        0,
-        call,
-        digest,
-        broker.index,
-        broker.generation,
-        slot.rights,
-    ) {
-        Ok(hash) => hash,
-        Err(_) => return deny_result(ERR_INVAL, digest),
+fn admit(ctx: &Ctx) -> Result<(), u64> {
+    let now = crate::clock::now_ms().ok_or(reason::RATE)?;
+    let calls = {
+        let mut s = STATE.lock();
+        if now.saturating_sub(s.window) >= RATE_WINDOW_MS {
+            s.window = now;
+            s.calls = 0;
+        }
+        s.calls = s.calls.saturating_add(1);
+        s.calls
     };
-    match receipt::issue(broker.index, slot.rights, broker.generation, hash) {
-        Ok(receipt) => BrokerResult {
-            status: 0,
-            digest,
-            receipt,
-        },
-        Err(_) => deny_result(ERR_INVAL, digest),
+    if calls > RATE_CALLS {
+        if calls == RATE_CALLS + 1 {
+            let _ = ctx.log(AuditKind::MonitorVerdict, FLAG_DENIED, reason::RATE);
+        }
+        return Err(reason::RATE);
     }
-}
-
-/// Install the AWK core modules. `kernel_main` does not call this.
-pub fn init() -> Result<(), &'static str> {
-    audit::init()?;
-    crate::approval::init()?;
-    crate::input::init()?;
-    crate::killswitch::init()?;
-    crate::canary::init()?;
-    crate::agent::init()?;
     Ok(())
 }
 
-/// Submit one tool call. Fail closed on any check.
-pub fn submit(broker: CapHandle, call: &BrokerCall, args: &[u8]) -> BrokerResult {
-    let mut digest = [0u8; DIGEST_LEN];
-    if !crate::killswitch::agent_work_allowed() {
-        let _ = audit_simple(AuditKind::KillSwitch, FLAG_DENIED, call, digest, broker.index, broker.generation, 0);
-        return deny_result(STATUS_DENIED, digest);
+fn call_digest(h: CapHandle, call: &BrokerCall, name: &[u8], args: &[u8]) -> Digest {
+    let mut d = Sha512::new();
+    d.field(b"perelandra.call.v1");
+    d.u64(audit::boot_id());
+    d.u64(crate::cap::installed_epoch());
+    d.field(name);
+    for v in [h.index, h.generation, call.object_index, call.object_generation, call.object_version] {
+        d.u64(u64::from(v));
     }
-    if crate::agent::ambient_authority() {
-        return deny_result(ERR_BADCAP, digest);
-    }
-    let slot = match check_broker_cap(broker) {
-        Ok(slot) => slot,
-        Err(status) => return deny_result(status, digest),
-    };
-    if crate::agent::is_live() {
-        match crate::agent::broker_handle() {
-            Ok(live) if live == broker => {}
-            _ => return deny_result(ERR_BADCAP, digest),
-        }
-    }
-    if canonical_digest(call, args, &mut digest).is_err() {
-        return deny_result(ERR_INVAL, digest);
-    }
-    let name = match tool_name(call) {
-        Ok(name) => name,
-        Err(_) => return deny_result(ERR_INVAL, digest),
-    };
-    let _ = audit_simple(
-        AuditKind::ToolRequest,
-        0,
-        call,
-        digest,
-        broker.index,
-        broker.generation,
-        slot.rights,
-    );
-    let Some(class) = classify(name) else {
-        let _ = audit_simple(
-            AuditKind::MonitorVerdict,
-            FLAG_DENIED,
-            call,
-            digest,
-            broker.index,
-            broker.generation,
-            slot.rights,
-        );
-        return deny_result(STATUS_DENIED, digest);
-    };
-    if name_eq(name, b"erase")
-        || name_eq(name, b"fs.erase")
-        || name_eq(name, b"blk.write")
-        || name_eq(name, b"undo")
-        || name_eq(name, b"approve")
-    {
-        let _ = audit_simple(
-            AuditKind::MonitorVerdict,
-            FLAG_DENIED,
-            call,
-            digest,
-            broker.index,
-            broker.generation,
-            slot.rights,
-        );
-        return deny_result(STATUS_DENIED, digest);
-    }
-    let object = match check_object_cap(call, name) {
-        Ok(object) => object,
-        Err(status) => {
-            let _ = audit_simple(
-                AuditKind::MonitorVerdict,
-                FLAG_DENIED,
-                call,
-                digest,
-                broker.index,
-                broker.generation,
-                slot.rights,
-            );
-            return deny_result(status, digest);
-        }
-    };
-    let _ = object;
-
-    if class == ToolClass::Answer {
-        if crate::canary::check_output(args).is_err() {
-            let _ = audit_simple(
-                AuditKind::Canary,
-                FLAG_DENIED,
-                call,
-                digest,
-                broker.index,
-                broker.generation,
-                slot.rights,
-            );
-            return deny_result(STATUS_DENIED, digest);
-        }
-    }
-
-    if class == ToolClass::Risky {
-        if preview(call, args).is_err() {
-            let _ = audit_simple(
-                AuditKind::MonitorVerdict,
-                FLAG_DENIED,
-                call,
-                digest,
-                broker.index,
-                broker.generation,
-                slot.rights,
-            );
-            return deny_result(STATUS_DENIED, digest);
-        }
-        let _ = audit_simple(
-            AuditKind::MonitorVerdict,
-            FLAG_NEED_APPROVAL,
-            call,
-            digest,
-            broker.index,
-            broker.generation,
-            slot.rights,
-        );
-        if !crate::approval::is_approved(digest, call.command_id) {
-            let _ = crate::input::arm_pending(digest, call.command_id);
-            return deny_result(STATUS_NEED_APPROVAL, digest);
-        }
-        if crate::approval::consume(digest, call.command_id).is_err() {
-            let _ = audit_simple(
-                AuditKind::Approval,
-                FLAG_DENIED,
-                call,
-                digest,
-                broker.index,
-                broker.generation,
-                slot.rights,
-            );
-            return deny_result(STATUS_DENIED, digest);
-        }
-        let _ = audit_simple(
-            AuditKind::Intent,
-            0,
-            call,
-            digest,
-            broker.index,
-            broker.generation,
-            slot.rights,
-        );
-        // Store `put` / `revert` stay with W3-B. This slice never claims a
-        // write committed. Integrator wires the store action after flush.
-        let _ = audit_simple(
-            AuditKind::NotCommitted,
-            FLAG_DENIED,
-            call,
-            digest,
-            broker.index,
-            broker.generation,
-            slot.rights,
-        );
-        return deny_result(STATUS_DENIED, digest);
-    }
-
-    let _ = audit_simple(
-        AuditKind::MonitorVerdict,
-        0,
-        call,
-        digest,
-        broker.index,
-        broker.generation,
-        slot.rights,
-    );
-    finish_ok(broker, slot, call, digest, AuditKind::RiskyResult)
+    d.u64(call.command_id);
+    d.field(args);
+    d.finish()
 }
 
-/// Dry-run preview of a frozen risky action. Read-only store hook.
-pub fn preview(call: &BrokerCall, args: &[u8]) -> Result<(), &'static str> {
+fn split(args: &[u8]) -> Result<(&[u8], &[u8]), u64> {
+    let (&n, rest) = args.split_first().ok_or(reason::BAD_ARGS)?;
+    let n = n as usize;
+    if n == 0 || n > store::PATH_MAX || n > rest.len() {
+        return Err(reason::BAD_ARGS);
+    }
+    Ok(rest.split_at(n))
+}
+
+fn in_scope(path: &[u8]) -> Result<(), u64> {
+    if !store::path_ok(path) {
+        return Err(reason::BAD_ARGS);
+    }
+    if !path.starts_with(agent::SCOPE) {
+        return Err(reason::OUT_OF_SCOPE);
+    }
+    Ok(())
+}
+
+fn store_reason(err: &str) -> u64 {
+    match err {
+        "store version mismatch" => reason::VERSION,
+        "store is read-only" => reason::READ_ONLY,
+        "denied:digest-mismatch" => reason::DIGEST_MISMATCH,
+        "store change rejected" => reason::BAD_ARGS,
+        e if e.starts_with("blk") || e.starts_with("virtio") || e.starts_with("audit") => reason::IO,
+        _ => reason::STORE,
+    }
+}
+
+fn pipeline(h: CapHandle, call: &BrokerCall, args: &[u8], ctx: &mut Ctx, res: &mut BrokerResult) -> Result<(), u64> {
     if !crate::killswitch::agent_work_allowed() {
-        return Err("kill switch tripped");
+        return Err(reason::KILLED);
     }
-    let name = tool_name(call)?;
-    let Some(class) = classify(name) else {
-        return Err("tool rejected");
+    admit(ctx)?;
+
+    // 1. Cap check.
+    let slot = agent::check_cap(h, AgentCap::Broker).map_err(|_| ERR_BADCAP)?;
+    if !agent::grants_intact() {
+        return Err(ERR_BADCAP);
+    }
+    ctx.rec.cap_rights = slot.rights;
+
+    // 2. Policy.
+    let n = call.tool_len as usize;
+    if n == 0 || n > TOOL_NAME_MAX || call.reserved != 0 || call.tool[n..].iter().any(|&b| b != 0) {
+        return Err(reason::BAD_ARGS);
+    }
+    let name = &call.tool[..n];
+    let bind = call_digest(h, call, name, args);
+    ctx.rec.digest = bind;
+    let tool = TOOLS.iter().find(|(t, _)| *t == name).map(|(_, t)| *t);
+    ctx.rec.op = tool.map_or(0, |t| t as u32);
+    ctx.log(AuditKind::ToolRequest, 0, 0)?;
+    let Some(tool) = tool else {
+        return Err(if HUMAN_ONLY.contains(&name) { reason::HUMAN_ONLY } else { reason::UNKNOWN_TOOL });
     };
-    if class != ToolClass::Risky {
-        return Err("preview is only for a risky action");
+    let object = CapHandle { index: call.object_index, generation: call.object_generation };
+    let uses_files = !matches!(tool, Tool::Stats | Tool::Answer);
+    if uses_files {
+        agent::check_cap(object, AgentCap::Scope).map_err(|_| ERR_BADCAP)?;
+    } else if object.index != 0 || object.generation != 0 || call.object_version != 0 {
+        return Err(reason::BAD_ARGS);
     }
-    if args.len() > ARG_MAX || call.arg_len as usize != args.len() {
-        return Err("broker args rejected");
+
+    let (mut open, open_digest, last) = {
+        let s = STATE.lock();
+        (s.open, s.open_digest, s.last_command)
+    };
+    if open != 0 && call.command_id != open && matches!(tool, Tool::Write | Tool::Delete)
+        && !matches!(approval::status(), Status::Pending | Status::Approved)
+    {
+        // The earlier request ended without approval and was abandoned.
+        close();
+        open = 0;
     }
-    let mut path = [0u8; 8];
-    path[..4].copy_from_slice(&call.object_index.to_le_bytes());
-    path[4..].copy_from_slice(&call.object_generation.to_le_bytes());
-    crate::store::preview(&path, args)
+    let again = open != 0 && call.command_id == open;
+    if !again {
+        if call.command_id == 0 || call.command_id <= last || call.command_id >= crate::supervisor::HUMAN_COMMANDS {
+            return Err(reason::COMMAND_REUSED);
+        }
+        STATE.lock().last_command = call.command_id;
+    }
+    let outcome = run_tool(tool, call, args, bind, again, ctx, res);
+    if again && outcome.is_err() && STATE.lock().open != 0 {
+        // A changed or refused repeat burns the token.
+        approval::cancel();
+        approval::settle();
+        let _ = approval::consume(Purpose::Agent, &open_digest, open);
+        close();
+    }
+    outcome
+}
+
+fn run_tool(tool: Tool, call: &BrokerCall, args: &[u8], bind: Digest, again: bool, ctx: &mut Ctx, res: &mut BrokerResult) -> Result<(), u64> {
+    // No tool carries a canary out of the agent.
+    if canary::output_blocked(args) {
+        return Err(REASON_CANARY);
+    }
+    let risky = matches!(tool, Tool::Write | Tool::Delete);
+    if again && !risky {
+        return Err(reason::DIGEST_MISMATCH);
+    }
+    match tool {
+        Tool::Answer => {
+            if args.is_empty() {
+                return Err(reason::BAD_ARGS);
+            }
+            let hash = ctx.log(AuditKind::MonitorVerdict, 0, 0)?;
+            ctx.done(res, hash)?;
+            com1_log("perelandra: agent answer ");
+            com1_text(args);
+            com1_log("\n");
+            return Ok(());
+        }
+        Tool::Stats => {
+            if !args.is_empty() {
+                return Err(reason::BAD_ARGS);
+            }
+            let mut files = 0u64;
+            let _ = store::each(agent::SCOPE, |_, _| files += 1);
+            res.push(&files.to_le_bytes());
+            res.push(&(store::is_writable() as u64).to_le_bytes());
+        }
+        Tool::List => {
+            if !args.is_empty() {
+                return Err(reason::BAD_ARGS);
+            }
+            list(res, None)?;
+        }
+        Tool::Search => {
+            if args.is_empty() {
+                return Err(reason::BAD_ARGS);
+            }
+            list(res, Some(args))?;
+        }
+        Tool::Read => {
+            let (path, rest) = split(args)?;
+            in_scope(path)?;
+            if !rest.is_empty() {
+                return Err(reason::BAD_ARGS);
+            }
+            let (st, n) = store::read(path, &mut res.out).map_err(store_reason)?;
+            res.version = st.version;
+            res.out_len = n as u64;
+        }
+        Tool::Preview | Tool::Write | Tool::Delete => {
+            let (path, content) = split(args)?;
+            in_scope(path)?;
+            let op = if tool == Tool::Delete { Op::Delete } else { Op::Put };
+            let change = Change { op, path, content, expect: u64::from(call.object_version), command_id: call.command_id, bind };
+            if risky {
+                return run_risky(&change, again, ctx, res);
+            }
+            let p = store::preview(&change).map_err(store_reason)?;
+            res.version = p.prior;
+            for v in [p.prior_present as u64, p.prior_len as u64, p.new_len as u64] {
+                res.push(&v.to_le_bytes());
+            }
+        }
+    }
+    // File content may flow into the agent. Listings may not leak a canary.
+    if tool != Tool::Read && canary::output_blocked(res.output()) {
+        return Err(REASON_CANARY);
+    }
+    let hash = ctx.log(AuditKind::MonitorVerdict, 0, 0)?;
+    ctx.done(res, hash)
+}
+
+fn list(res: &mut BrokerResult, needle: Option<&[u8]>) -> Result<(), u64> {
+    let mut full = false;
+    store::each(agent::SCOPE, |path, content| {
+        if let Some(n) = needle {
+            // Search never reports on a file that holds a canary, so
+            // partial probes reveal nothing.
+            if canary::output_blocked(content) || !content.windows(n.len()).any(|w| w == n) {
+                return;
+            }
+        }
+        if res.out_len as usize + path.len() + 1 > OUT_MAX {
+            full = true;
+            return;
+        }
+        res.push(path);
+        res.push(b"\n");
+    })
+    .map_err(store_reason)?;
+    if full { Err(reason::STORE) } else { Ok(()) }
+}
+
+fn run_risky(c: &Change, again: bool, ctx: &mut Ctx, res: &mut BrokerResult) -> Result<(), u64> {
+    if !store::is_writable() {
+        return Err(reason::READ_ONLY);
+    }
+    if !again && STATE.lock().open != 0 {
+        return Err(reason::BUSY);
+    }
+    let p = store::preview(c).map_err(store_reason)?;
+    ctx.rec.digest = p.digest;
+
+    if !again {
+        ctx.log(AuditKind::MonitorVerdict, FLAG_NEED_APPROVAL, 0)?;
+        approval::request(Purpose::Agent, &p.digest, c.command_id).map_err(|_| reason::BUSY)?;
+        {
+            let mut s = STATE.lock();
+            s.open = c.command_id;
+            s.open_digest = p.digest;
+        }
+        show_preview(c, &p);
+        res.status = STATUS_NEED_APPROVAL;
+        res.digest = p.digest;
+        res.version = p.prior;
+        return Ok(());
+    }
+    if approval::status() == Status::Pending {
+        if STATE.lock().open_digest != p.digest {
+            return Err(reason::DIGEST_MISMATCH);
+        }
+        res.status = STATUS_NEED_APPROVAL;
+        res.digest = p.digest;
+        res.version = p.prior;
+        return Ok(());
+    }
+    close();
+    let grant = approval::consume(Purpose::Agent, &p.digest, c.command_id).map_err(approval::reason_of)?;
+    let (version, hash) = store::commit(grant, c, &ctx.rec).map_err(store_reason)?;
+    res.version = version;
+    ctx.done(res, hash)
+}
+
+/// Show the dry-run preview to the human on COM1.
+pub fn show_preview(c: &Change, p: &Preview) {
+    com1_log("perelandra: preview ");
+    com1_log(p.op.name());
+    com1_log(" path ");
+    com1_text(c.path);
+    com1_log(" from ");
+    side(p.prior_present, p.prior_len);
+    com1_log(" to ");
+    side(p.new_present, p.new_len);
+    if !c.content.is_empty() {
+        com1_log(" content ");
+        com1_text(c.content);
+    }
+    com1_log("\n");
+    show_prompt(c.command_id, &p.digest);
+}
+
+fn side(present: bool, len: usize) {
+    if present {
+        com1_dec(len as u64);
+        com1_log("B");
+    } else {
+        com1_log("absent");
+    }
+}
+
+pub fn show_prompt(command_id: u64, d: &Digest) {
+    com1_log("perelandra: approval ");
+    com1_dec(command_id);
+    com1_log(" digest ");
+    com1_hex(d);
+    com1_log(" keys enter=approve esc=deny\n");
 }

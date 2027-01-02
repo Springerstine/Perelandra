@@ -2,326 +2,372 @@
 
 //! Ring-3 agent process with no ambient authority.
 //!
-//! The agent holds only the caps it was granted. It has no write, delete,
-//! exec, net, approve, or audit-write cap. Tool calls go through the
-//! broker endpoint (`security.md` §4).
-//!
-//! `kernel_main` does not call this module. Mapping the agent image and
-//! entering ring 3 stay integrator requests.
+//! The agent holds three caps: the broker endpoint, read access to one
+//! directory, and its own memory. It has no write, delete, exec, net,
+//! grant, approve, or audit cap. The kernel supervisor starts and stops
+//! it. The built-in image runs one step per resume from a mailbox page.
 
 #![allow(dead_code)]
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::audit::{self, AuditKind, AuditRecord};
-use crate::cap::{
-    self, CapHandle, CapKind, RIGHT_DELETE, RIGHT_EXEC, RIGHT_GRANT, RIGHT_NET_SEND, RIGHT_READ,
-    RIGHT_WRITE,
-};
-use crate::sched::{self, ThreadId};
-use crate::uaddr::{UserSpace, USER_STACK_TOP};
+use crate::cap::{self, CapHandle, CapKind, CapSlot, RIGHT_READ, RIGHT_WRITE};
+use crate::sched::{self, Stop, ThreadId};
+use crate::sha512::DIGEST_LEN;
+use crate::sync::SpinLock;
+use crate::syscall::{ERR_BADCAP, ERR_INVAL, ERR_NOSYS};
+use crate::uaddr::{PAGE, UserProt, UserSpace};
 
-/// Month-1 agent cap set names. Granting any other cap fails closed.
-#[repr(u32)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub const CODE: u64 = 0x40_0000;
+pub const MAILBOX: u64 = 0x40_1000;
+pub const SCRATCH: u64 = 0x50_0000;
+pub const SCRATCH_PAGES: u64 = 4;
+const MAX_THREADS: usize = 4;
+
+/// The only directory the agent can name.
+pub const SCOPE: &[u8] = b"work/";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum AgentCap {
-    ModelRead = 1,
-    ScopeDirRead = 2,
-    BrokerSend = 3,
-    OwnMemory = 4,
-    GraphReadPropose = 5,
+    Broker = 0,
+    Scope = 1,
+    Memory = 2,
 }
 
-/// User instruction pointer reserved for the agent image.
-pub const AGENT_USER_RIP: u64 = 0x0000_0000_0040_0000;
+const GRANT_SET: [(CapKind, u32); 3] = [
+    (CapKind::Endpoint, RIGHT_READ),
+    (CapKind::File, RIGHT_READ),
+    (CapKind::Memory, RIGHT_READ | RIGHT_WRITE),
+];
+const NO_CAP: CapHandle = CapHandle { index: 0, generation: 0 };
 
-const FORBIDDEN_RIGHTS: u32 = RIGHT_WRITE | RIGHT_DELETE | RIGHT_EXEC | RIGHT_GRANT | RIGHT_NET_SEND;
-const GRANT_COUNT: usize = 5;
+/// Mailbox offsets and modes of the built-in image.
+pub mod mb {
+    pub const MODE: u64 = 0;
+    pub const NR: u64 = 8;
+    pub const ARGS: u64 = 16;
+    pub const RET: u64 = 64;
+    pub const COUNT: u64 = 72;
+    pub const AUX: u64 = 80;
+    pub const CHILD: u64 = 88;
+    pub const CALL: u64 = 128;
+    pub const DATA: u64 = 256;
+    pub const RESULT: u64 = 1536;
 
-static LIVE: AtomicBool = AtomicBool::new(false);
-static HALTED: AtomicBool = AtomicBool::new(false);
-static LOCK: AtomicBool = AtomicBool::new(false);
-static mut SPACE: UserSpace = UserSpace::empty();
-static mut THREAD: ThreadId = ThreadId::NONE;
-static mut GRANTS: [CapHandle; GRANT_COUNT] = [CapHandle {
-    index: 0,
-    generation: 0,
-}; GRANT_COUNT];
-static mut GRANT_RIGHTS: [u32; GRANT_COUNT] = [0; GRANT_COUNT];
-static mut BROKER: CapHandle = CapHandle {
-    index: 0,
-    generation: 0,
-};
-
-struct Guard;
-
-impl Drop for Guard {
-    fn drop(&mut self) {
-        LOCK.store(false, Ordering::Release);
-    }
+    pub const SYSCALL: u64 = 1;
+    pub const SPIN: u64 = 2;
+    pub const PORT_IO: u64 = 3;
+    pub const LOAD: u64 = 4;
+    pub const STORE: u64 = 5;
+    pub const READ_CS: u64 = 6;
+    pub const WAIT_CHILD: u64 = 7;
 }
 
-fn lock() -> Guard {
-    while LOCK
-        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        core::hint::spin_loop();
-    }
-    Guard
+core::arch::global_asm!(
+    r#"
+.section .rodata.agent_image,"a"
+.global agent_image_start, agent_image_child, agent_image_end
+agent_image_start:
+    mov ebx, 0x401000
+2:
+    mov rax, [rbx]
+    mov rdi, [rbx + 16]
+    cmp rax, 1
+    je 3f
+    cmp rax, 2
+    je 4f
+    cmp rax, 3
+    je 5f
+    cmp rax, 4
+    je 6f
+    cmp rax, 5
+    je 7f
+    cmp rax, 6
+    je 8f
+    cmp rax, 7
+    je 9f
+    ud2
+3:
+    mov rax, [rbx + 8]
+    mov rsi, [rbx + 24]
+    mov rdx, [rbx + 32]
+    mov r10, [rbx + 40]
+    mov r8, [rbx + 48]
+    mov r9, [rbx + 56]
+    syscall
+    mov [rbx + 64], rax
+    jmp 10f
+4:
+    inc qword ptr [rbx + 72]
+    pause
+    jmp 4b
+5:
+    in al, 0x60
+    jmp 10f
+6:
+    mov rax, [rdi]
+    mov [rbx + 80], rax
+    jmp 10f
+7:
+    mov qword ptr [rdi], 1
+    jmp 10f
+8:
+    xor eax, eax
+    mov ax, cs
+    mov [rbx + 80], rax
+    jmp 10f
+9:
+    cmp qword ptr [rbx + 88], 0
+    je 9b
+10:
+    mov eax, 11
+    syscall
+    jmp 2b
+agent_image_child:
+    mov ebx, 0x401000
+    inc qword ptr [rbx + 88]
+    mov eax, 3
+    xor edi, edi
+    syscall
+    ud2
+agent_image_end:
+.text
+"#
+);
+
+unsafe extern "C" {
+    static agent_image_start: u8;
+    static agent_image_child: u8;
+    static agent_image_end: u8;
 }
 
-fn kernel_cr3() -> u64 {
-    let value: u64;
-    unsafe {
-        core::arch::asm!("mov {value}, cr3", value = out(reg) value, options(nomem, nostack, preserves_flags));
-    }
-    value
+pub fn image() -> &'static [u8] {
+    let start = &raw const agent_image_start;
+    let len = (&raw const agent_image_end) as usize - start as usize;
+    // SAFETY: both symbols bound one read-only block.
+    unsafe { core::slice::from_raw_parts(start, len) }
 }
 
-fn log_grant(handle: CapHandle, rights: u32) {
-    let mut record = AuditRecord::empty();
-    record.kind = AuditKind::CapGrant as u32;
-    record.cap_slot = handle.index;
-    record.cap_generation = handle.generation;
-    record.cap_rights = rights;
-    let _ = audit::append(&record);
+pub fn child_entry() -> u64 {
+    CODE + ((&raw const agent_image_child) as u64 - (&raw const agent_image_start) as u64)
 }
 
-fn grant(kind: CapKind, rights: u32, object: u64) -> Result<CapHandle, &'static str> {
-    if rights & FORBIDDEN_RIGHTS != 0 && kind != CapKind::Memory {
-        return Err("agent grant would add ambient rights");
-    }
-    if kind != CapKind::Memory && rights != RIGHT_READ {
-        return Err("agent grant rights rejected");
-    }
-    let handle = cap::insert_installed(kind, rights, object)?;
-    log_grant(handle, rights);
-    Ok(handle)
+struct Agent {
+    space: UserSpace,
+    lead: ThreadId,
+    caps: [CapHandle; 3],
+    mailbox: u64,
 }
 
-/// Reset agent state. Does not spawn.
-pub fn init() -> Result<(), &'static str> {
-    let _guard = lock();
-    unsafe {
-        if LIVE.load(Ordering::Acquire) {
-            return Err("agent already live");
-        }
-        SPACE = UserSpace::empty();
-        THREAD = ThreadId::NONE;
-        GRANTS = [CapHandle {
-            index: 0,
-            generation: 0,
-        }; GRANT_COUNT];
-        GRANT_RIGHTS = [0; GRANT_COUNT];
-        BROKER = CapHandle {
-            index: 0,
-            generation: 0,
-        };
-    }
-    HALTED.store(false, Ordering::Release);
-    Ok(())
+static AGENT: SpinLock<Agent> = SpinLock::new(Agent {
+    space: UserSpace::empty(), lead: ThreadId::NONE, caps: [NO_CAP; 3], mailbox: 0,
+});
+/// CR3 of the live agent. Readable without the lock.
+static CR3: AtomicU64 = AtomicU64::new(0);
+
+fn cap_record(kind: AuditKind, h: CapHandle, rights: u32) -> Result<(), &'static str> {
+    let mut r = AuditRecord::new(kind);
+    r.cap_slot = h.index;
+    r.cap_generation = h.generation;
+    r.cap_rights = rights;
+    audit::append(&r).map(|_| ())
 }
 
-/// Spawn the agent process with the month-1 cap set and no ambient rights.
-pub fn spawn() -> Result<CapHandle, &'static str> {
+pub fn spawn() -> Result<(), &'static str> {
     if !crate::killswitch::agent_work_allowed() {
         return Err("kill switch tripped");
     }
-    if HALTED.load(Ordering::Acquire) {
-        return Err("agent halted");
-    }
-    if LIVE.load(Ordering::Acquire) {
+    if is_live() {
         return Err("agent already live");
     }
-    if !cap::is_installed() {
-        return Err("capability table is not installed");
+    let mut space = UserSpace::create(crate::cpu::kernel_cr3())?;
+    let top = space.map_stack()?;
+    space.map_new(CODE, UserProt::ReadExec, image())?;
+    space.map_new(MAILBOX, UserProt::ReadWrite, &[])?;
+    for i in 0..SCRATCH_PAGES {
+        space.map_new(SCRATCH + i * PAGE, UserProt::ReadWrite, &[])?;
     }
-    if !sched::is_ready() {
-        return Err("scheduler is not installed");
+    let mailbox = space.frame_alias(MAILBOX).ok_or("agent mailbox")?;
+    let cr3 = space.cr3();
+    let lead = sched::create_supervised(cr3, CODE, top - 64)?;
+    {
+        let mut a = AGENT.lock();
+        a.space = space;
+        a.lead = lead;
+        a.mailbox = mailbox;
+        a.caps = [NO_CAP; 3];
     }
-
-    let cr3 = kernel_cr3();
-    let mut space = UserSpace::create(cr3)?;
-    let stack_top = space.map_stack()?;
-    let user_rsp = if stack_top != 0 {
-        stack_top
-    } else {
-        USER_STACK_TOP
-    };
-    let user_cr3 = space.cr3();
-
-    let model = grant(CapKind::Model, RIGHT_READ, 1)?;
-    let scope = match grant(CapKind::File, RIGHT_READ, 2) {
-        Ok(handle) => handle,
-        Err(err) => {
-            let _ = cap::revoke_installed(model);
-            return Err(err);
+    CR3.store(cr3, Ordering::Release);
+    let granted = (|| {
+        crate::broker::reset();
+        audit::event(AuditKind::Agent, 0, 0, &[0; DIGEST_LEN], 1)?;
+        for (i, &(kind, rights)) in GRANT_SET.iter().enumerate() {
+            let h = cap::insert_installed(kind, rights, i as u64 + 1)?;
+            AGENT.lock().caps[i] = h;
+            cap_record(AuditKind::CapGrant, h, rights)?;
         }
-    };
-    let broker = match grant(CapKind::Endpoint, RIGHT_READ, 3) {
-        Ok(handle) => handle,
-        Err(err) => {
-            let _ = cap::revoke_installed(model);
-            let _ = cap::revoke_installed(scope);
-            return Err(err);
+        // A trip during spawn may have missed the new thread.
+        if !crate::killswitch::agent_work_allowed() {
+            return Err("kill switch tripped");
         }
-    };
-    let memory = match grant(CapKind::Memory, RIGHT_READ | RIGHT_WRITE, 4) {
-        Ok(handle) => handle,
-        Err(err) => {
-            let _ = cap::revoke_installed(model);
-            let _ = cap::revoke_installed(scope);
-            let _ = cap::revoke_installed(broker);
-            return Err(err);
-        }
-    };
-    let graph = match grant(CapKind::File, RIGHT_READ, 5) {
-        Ok(handle) => handle,
-        Err(err) => {
-            let _ = cap::revoke_installed(model);
-            let _ = cap::revoke_installed(scope);
-            let _ = cap::revoke_installed(broker);
-            let _ = cap::revoke_installed(memory);
-            return Err(err);
-        }
-    };
-
-    let thread = match sched::create(user_cr3, AGENT_USER_RIP, user_rsp) {
-        Ok(id) => id,
-        Err(err) => {
-            let _ = cap::revoke_installed(model);
-            let _ = cap::revoke_installed(scope);
-            let _ = cap::revoke_installed(broker);
-            let _ = cap::revoke_installed(memory);
-            let _ = cap::revoke_installed(graph);
-            return Err(err);
-        }
-    };
-
-    let _guard = lock();
-    unsafe {
-        SPACE = space;
-        THREAD = thread;
-        GRANTS = [model, scope, broker, memory, graph];
-        GRANT_RIGHTS = [
-            RIGHT_READ,
-            RIGHT_READ,
-            RIGHT_READ,
-            RIGHT_READ | RIGHT_WRITE,
-            RIGHT_READ,
-        ];
-        BROKER = broker;
+        Ok(())
+    })();
+    if granted.is_err() {
+        let _ = halt();
     }
-    LIVE.store(true, Ordering::Release);
-    HALTED.store(false, Ordering::Release);
-    Ok(broker)
+    granted
 }
 
-/// Broker endpoint granted to the live agent.
-pub fn broker_handle() -> Result<CapHandle, &'static str> {
-    if !LIVE.load(Ordering::Acquire) {
-        return Err("agent is not live");
-    }
-    let _guard = lock();
-    unsafe { Ok(BROKER) }
+pub fn is_live() -> bool {
+    CR3.load(Ordering::Acquire) != 0
 }
 
-/// True when `handle` is one of the agent's granted caps.
-pub fn holds(handle: CapHandle) -> bool {
-    if !LIVE.load(Ordering::Acquire) {
-        return false;
-    }
-    let _guard = lock();
-    unsafe {
-        let mut i = 0;
-        while i < GRANT_COUNT {
-            if GRANTS[i] == handle {
-                return true;
-            }
-            i += 1;
-        }
-    }
-    false
+pub fn cr3() -> u64 {
+    CR3.load(Ordering::Acquire)
 }
 
-/// True when the live agent holds ambient authority.
-pub fn ambient_authority() -> bool {
-    if !LIVE.load(Ordering::Acquire) {
-        return false;
+pub fn handle(which: AgentCap) -> CapHandle {
+    AGENT.lock().caps[which as usize]
+}
+
+/// Resolve `h` as the agent's `which` cap with exactly its granted rights.
+pub fn check_cap(h: CapHandle, which: AgentCap) -> Result<CapSlot, &'static str> {
+    let i = which as usize;
+    if !is_live() || h.generation == 0 || handle(which) != h {
+        return Err("cap not granted to the agent");
     }
-    let _guard = lock();
-    unsafe {
-        let mut i = 0;
-        while i < GRANT_COUNT {
-            let handle = GRANTS[i];
-            match cap::lookup_installed(handle, RIGHT_READ) {
-                Ok(slot) => {
-                    if i != 3 && slot.rights & FORBIDDEN_RIGHTS != 0 {
-                        return true;
-                    }
-                    if i == 3 && slot.rights & (RIGHT_DELETE | RIGHT_EXEC | RIGHT_GRANT | RIGHT_NET_SEND) != 0
-                    {
-                        return true;
-                    }
-                    if slot.rights != GRANT_RIGHTS[i] {
-                        return true;
-                    }
-                }
-                Err(_) => return true,
-            }
-            i += 1;
-        }
-        match cap::lookup_installed(BROKER, RIGHT_READ) {
-            Ok(slot) if slot.kind == CapKind::Endpoint => false,
-            _ => true,
-        }
+    let (kind, rights) = GRANT_SET[i];
+    let slot = cap::lookup_installed(h, rights)?;
+    if slot.kind != kind || slot.rights != rights || slot.object != i as u64 + 1 {
+        return Err("agent cap drifted");
+    }
+    Ok(slot)
+}
+
+/// True when every granted cap still matches the grant set.
+pub fn grants_intact() -> bool {
+    [AgentCap::Broker, AgentCap::Scope, AgentCap::Memory].iter().all(|&c| check_cap(handle(c), c).is_ok())
+}
+
+/// True when the calling thread belongs to the live agent.
+pub fn caller_is_agent() -> bool {
+    let cr3 = cr3();
+    cr3 != 0 && sched::this_thread().is_some_and(|(_, c)| c == cr3)
+}
+
+/// Ask every agent thread to stop. Safe in IRQ context.
+pub fn request_stop() {
+    let cr3 = cr3();
+    if cr3 != 0 {
+        sched::request_stop(cr3);
     }
 }
 
-/// Stop every agent thread. Called by the kill switch.
+/// Stop the agent and free it. If a thread does not stop, the address
+/// space stays allocated and the agent cannot start again.
 pub fn halt() -> Result<(), &'static str> {
-    if !LIVE.load(Ordering::Acquire) && !HALTED.load(Ordering::Acquire) {
-        HALTED.store(true, Ordering::Release);
+    let cr3 = cr3();
+    if cr3 == 0 {
         return Ok(());
     }
-    HALTED.store(true, Ordering::Release);
-    let thread = {
-        let _guard = lock();
-        unsafe { THREAD }
+    sched::stop_and_destroy(cr3)?;
+    let (space, caps) = {
+        let mut a = AGENT.lock();
+        a.lead = ThreadId::NONE;
+        a.mailbox = 0;
+        CR3.store(0, Ordering::Release);
+        (core::mem::replace(&mut a.space, UserSpace::empty()), core::mem::replace(&mut a.caps, [NO_CAP; 3]))
     };
-    if !thread.is_none() {
-        let _ = sched::destroy(thread);
-    }
-    let grants = {
-        let _guard = lock();
-        unsafe { GRANTS }
-    };
-    let mut i = 0;
-    while i < GRANT_COUNT {
-        if grants[i].generation != 0 {
-            let _ = cap::revoke_installed(grants[i]);
+    drop(space);
+    crate::broker::reset();
+    let mut result = Ok(());
+    for (i, h) in caps.into_iter().enumerate() {
+        if h.generation != 0 {
+            // An earlier error must not skip a later revoke.
+            let revoked = cap::revoke_installed(h);
+            let logged = cap_record(AuditKind::CapRevoke, h, GRANT_SET[i].1);
+            result = result.and(revoked).and(logged);
         }
-        i += 1;
     }
-    LIVE.store(false, Ordering::Release);
-    let _guard = lock();
-    unsafe {
-        THREAD = ThreadId::NONE;
-        GRANTS = [CapHandle {
-            index: 0,
-            generation: 0,
-        }; GRANT_COUNT];
-        BROKER = CapHandle {
-            index: 0,
-            generation: 0,
-        };
-        SPACE = UserSpace::empty();
-    }
-    Ok(())
+    result.and(audit::event(AuditKind::Agent, 0, 0, &[0; DIGEST_LEN], 0).map(|_| ()))
 }
 
-/// True while the agent process is live and not halted.
-pub fn is_live() -> bool {
-    LIVE.load(Ordering::Acquire) && !HALTED.load(Ordering::Acquire)
+/// Run the agent on this CPU until it yields, stops, or is killed.
+pub fn resume() -> Result<Stop, &'static str> {
+    let lead = AGENT.lock().lead;
+    if lead.is_none() {
+        return Err("agent is not live");
+    }
+    sched::run(lead)
+}
+
+pub fn lead() -> ThreadId {
+    AGENT.lock().lead
+}
+
+/// Kernel alias of the mailbox page. Valid while the agent is live.
+pub fn mailbox() -> Option<*mut u8> {
+    let m = AGENT.lock().mailbox;
+    (m != 0).then_some(m as *mut u8)
+}
+
+fn caller_check(h: CapHandle) -> Result<u64, u64> {
+    if !caller_is_agent() {
+        return Err(ERR_NOSYS);
+    }
+    if !crate::killswitch::agent_work_allowed() {
+        return Err(ERR_BADCAP);
+    }
+    check_cap(h, AgentCap::Memory).map_err(|_| ERR_BADCAP)?;
+    Ok(cr3())
+}
+
+/// Unmap pages inside the agent's scratch range only.
+pub fn sys_munmap(h: CapHandle, addr: u64, len: u64) -> u64 {
+    let cr3 = match caller_check(h) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let end = SCRATCH + SCRATCH_PAGES * PAGE;
+    if len == 0 || addr % PAGE != 0 || len % PAGE != 0 || addr < SCRATCH || addr.checked_add(len).is_none_or(|e| e > end) {
+        return ERR_INVAL;
+    }
+    let mut a = AGENT.lock();
+    if a.space.cr3() != cr3 {
+        return ERR_NOSYS;
+    }
+    let pages = (0..len / PAGE).map(|i| addr + i * PAGE);
+    if pages.clone().any(|p| a.space.frame_alias(p).is_none()) {
+        return ERR_INVAL;
+    }
+    for p in pages {
+        if a.space.unmap_page(p).is_err() {
+            return ERR_INVAL;
+        }
+    }
+    0
+}
+
+/// Start another thread inside the agent's own code.
+pub fn sys_thread_create(h: CapHandle, rip: u64, rsp: u64) -> u64 {
+    let cr3 = match caller_check(h) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    if rip < CODE || rip >= CODE + image().len() as u64 {
+        return ERR_INVAL;
+    }
+    if sched::group_len(cr3) >= MAX_THREADS {
+        return ERR_INVAL;
+    }
+    match sched::create_supervised(cr3, rip, rsp) {
+        Ok(id) => {
+            if !crate::killswitch::agent_work_allowed() {
+                sched::request_stop(cr3);
+            }
+            id.0
+        }
+        Err(_) => ERR_INVAL,
+    }
 }

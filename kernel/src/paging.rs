@@ -499,7 +499,7 @@ fn check_stacks(hhdm: u64) -> Result<(), &'static str> {
     check_stack(
         &raw const kernel_guard_kernel,
         &raw const kernel_stack_kernel,
-        4,
+        16,
         hhdm,
     )?;
     check_stack(

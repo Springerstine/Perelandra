@@ -1,225 +1,205 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Write guard. Deny by default. Writes only to the approved boot-medium
-//! target inside `PDATA`. Denied writes go to the audit hook.
+//! Write guard. Deny by default.
 //!
-//! Zero UUID, two matches, or a non-USB disk = read-only, except a QEMU
-//! virtio-blk bind (`feature = "qemu"`), which is the Wave 3 storage path.
-//!
-//! `kernel_main` does not call this module. Limine `gpt_part_uuid` wiring
-//! is an integrator request; this module takes the identity as arguments.
+//! Writes go only to the audit and files areas of the data partition on
+//! the disk that holds the boot partition UUID. The GPT, the superblock,
+//! and every other sector stay read-only. A zero UUID, zero or several
+//! matches, a disk without flush, or a missing human approval keeps the
+//! disk read-only.
 
 #![allow(dead_code)]
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use crate::approval::{Grant, Purpose};
+use crate::sha512::{Digest, Sha512};
+use crate::sync::SpinLock;
 
-/// GPT partition UUID length.
 pub const UUID_LEN: usize = 16;
 
-/// Boot-medium identity used by the guard.
-#[repr(C)]
-#[derive(Clone, Copy)]
+/// Boot-medium identity.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct BootTarget {
     pub gpt_part_uuid: [u8; UUID_LEN],
-    pub usb: u32,
     pub matches: u32,
 }
 
-impl BootTarget {
-    pub const fn zero() -> Self {
-        Self {
-            gpt_part_uuid: [0; UUID_LEN],
-            usb: 0,
-            matches: 0,
+/// One writable area in absolute sectors.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Area {
+    pub start: u64,
+    pub sectors: u64,
+}
+
+impl Area {
+    pub const NONE: Area = Area { start: 0, sectors: 0 };
+
+    pub fn end(&self) -> Option<u64> {
+        self.start.checked_add(self.sectors)
+    }
+
+    pub fn contains(&self, lba: u64, len: u64) -> bool {
+        match (lba.checked_add(len), self.end()) {
+            (Some(end), Some(limit)) => len != 0 && self.sectors != 0 && lba >= self.start && end <= limit,
+            _ => false,
         }
     }
 
-    fn uuid_zero(&self) -> bool {
-        let mut i = 0;
-        while i < UUID_LEN {
-            if self.gpt_part_uuid[i] != 0 {
-                return false;
-            }
-            i += 1;
+    pub fn overlaps(&self, other: &Area) -> bool {
+        match (self.end(), other.end()) {
+            (Some(a), Some(b)) => self.start < b && other.start < a,
+            _ => true,
         }
-        true
-    }
-
-    fn same(&self, other: &BootTarget) -> bool {
-        self.usb == other.usb
-            && self.matches == other.matches
-            && self.gpt_part_uuid == other.gpt_part_uuid
     }
 }
 
-static LOCK: AtomicBool = AtomicBool::new(false);
-static mut READY: bool = false;
-static mut ARMED: bool = false;
-static mut TARGET: BootTarget = BootTarget::zero();
-static mut PDATA_START: u64 = 0;
-static mut PDATA_SECTORS: u64 = 0;
-static mut COMMAND_ID: u64 = 0;
-
-struct Guard;
-
-impl Drop for Guard {
-    fn drop(&mut self) {
-        LOCK.store(false, Ordering::Release);
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Writer {
+    Audit,
+    Files,
 }
 
-fn lock() -> Guard {
-    while LOCK
-        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        core::hint::spin_loop();
-    }
-    Guard
+struct State {
+    ready: bool,
+    configured: bool,
+    armed: bool,
+    sealed: bool,
+    target: BootTarget,
+    part: Area,
+    audit: Area,
+    files: Area,
+    denied: u64,
 }
 
-/// Install the guard in the deny-all state.
+static STATE: SpinLock<State> = SpinLock::new(State {
+    ready: false,
+    configured: false,
+    armed: false,
+    sealed: false,
+    target: BootTarget { gpt_part_uuid: [0; UUID_LEN], matches: 0 },
+    part: Area::NONE,
+    audit: Area::NONE,
+    files: Area::NONE,
+    denied: 0,
+});
+
+/// Install the guard in the deny-all state. Once per boot.
 pub fn init() -> Result<(), &'static str> {
-    let _g = lock();
-    unsafe {
-        READY = true;
-        ARMED = false;
-        TARGET = BootTarget::zero();
-        PDATA_START = 0;
-        PDATA_SECTORS = 0;
-        COMMAND_ID = 0;
+    let mut s = STATE.lock();
+    if s.ready {
+        return Err("write guard already installed");
     }
+    s.ready = true;
     Ok(())
 }
 
-/// Record the `PDATA` LBA range. Writes stay denied until [`arm`].
-pub fn set_pdata_range(start_lba: u64, sectors: u64) -> Result<(), &'static str> {
-    let _g = lock();
-    unsafe {
-        if !READY {
-            return Err("write guard not initialized");
-        }
-        if sectors == 0 {
-            PDATA_START = 0;
-            PDATA_SECTORS = 0;
-            ARMED = false;
-            return Err("pdata range empty");
-        }
-        PDATA_START = start_lba;
-        PDATA_SECTORS = sectors;
+/// Check an identity without changing state.
+pub fn identity_ok(target: &BootTarget) -> Result<(), &'static str> {
+    if target.gpt_part_uuid == [0; UUID_LEN] {
+        return Err("write guard zero uuid");
     }
-    Ok(())
-}
-
-/// Command id used when a denied write is audited.
-pub fn set_command_id(command_id: u64) {
-    let _g = lock();
-    unsafe {
-        COMMAND_ID = command_id;
+    match target.matches {
+        0 => Err("write guard no matching disk"),
+        1 => Ok(()),
+        _ => Err("write guard several matching disks"),
     }
 }
 
-/// Current command id for the audit hook.
-pub fn command_id() -> u64 {
-    unsafe { COMMAND_ID }
-}
-
-/// Armed boot target, or zeros when deny-all.
-pub fn armed_target() -> BootTarget {
-    unsafe {
-        if ARMED {
-            TARGET
-        } else {
-            BootTarget::zero()
-        }
+/// Record the target and its areas once. Writes stay denied.
+pub fn configure(target: BootTarget, part: Area, audit: Area, files: Area) -> Result<(), &'static str> {
+    let mut s = STATE.lock();
+    if !s.ready {
+        return Err("write guard not initialized");
     }
-}
-
-/// Arm writes to one approved boot target. Deny remains the default.
-pub fn arm(target: BootTarget) -> Result<(), &'static str> {
-    let _g = lock();
-    unsafe {
-        if !READY {
-            return Err("write guard not initialized");
-        }
-        ARMED = false;
-        TARGET = BootTarget::zero();
-        if !identity_ok(&target) {
-            return Err("write guard identity rejected");
-        }
-        if PDATA_SECTORS == 0 {
-            return Err("write guard pdata unset");
-        }
-        TARGET = target;
-        ARMED = true;
+    if s.configured {
+        return Err("write guard already configured");
     }
-    Ok(())
-}
-
-/// Drop the armed target. Writes return to deny-all.
-pub fn disarm() {
-    let _g = lock();
-    unsafe {
-        ARMED = false;
-        TARGET = BootTarget::zero();
-    }
-}
-
-/// True only for an approved boot-medium `PDATA` write.
-pub fn allow_write(target: BootTarget, lba: u64, len: u64) -> bool {
-    let _g = lock();
-    unsafe {
-        if !READY || !ARMED {
-            return false;
-        }
-        let armed = TARGET;
-        if !identity_ok(&target) || !armed.same(&target) {
-            return false;
-        }
-        range_inside_pdata(lba, len)
-    }
-}
-
-/// Record a denied write through the audit hook.
-pub fn deny_write(command_id: u64) -> Result<(), &'static str> {
-    let _ = crate::audit::append_denied_write(command_id);
-    Ok(())
-}
-
-fn identity_ok(target: &BootTarget) -> bool {
-    if target.uuid_zero() || target.matches != 1 {
-        return false;
-    }
-    if target.usb != 0 {
-        return true;
-    }
-    qemu_virtio_medium()
-}
-
-fn qemu_virtio_medium() -> bool {
-    #[cfg(feature = "qemu")]
+    identity_ok(&target)?;
+    // Sector 0 of the partition is the superblock and is never writable.
+    let body = Area { start: part.start.checked_add(1).ok_or("write guard range")?, sectors: part.sectors.saturating_sub(1) };
+    if part.start < 34
+        || !body.contains(audit.start, audit.sectors)
+        || !body.contains(files.start, files.sectors)
+        || audit.overlaps(&files)
     {
-        crate::virtio_blk::is_bound()
+        return Err("write guard range rejected");
     }
-    #[cfg(not(feature = "qemu"))]
-    {
-        false
-    }
+    s.target = target;
+    s.part = part;
+    s.audit = audit;
+    s.files = files;
+    s.configured = true;
+    Ok(())
 }
 
-fn range_inside_pdata(lba: u64, len: u64) -> bool {
-    unsafe {
-        if PDATA_SECTORS == 0 || len == 0 {
-            return false;
-        }
-        let end = match lba.checked_add(len) {
-            Some(v) => v,
-            None => return false,
-        };
-        let pdata_end = match PDATA_START.checked_add(PDATA_SECTORS) {
-            Some(v) => v,
-            None => return false,
-        };
-        lba >= PDATA_START && end <= pdata_end
+/// Digest that the per-boot mount approval binds.
+pub fn mount_digest(device_id: &[u8; 20], capacity: u64) -> Result<Digest, &'static str> {
+    let s = STATE.lock();
+    if !s.configured {
+        return Err("write guard not configured");
     }
+    let mut h = Sha512::new();
+    h.field(b"perelandra.mount.v1");
+    h.field(&s.target.gpt_part_uuid);
+    h.field(device_id);
+    h.u64(capacity);
+    for a in [s.part, s.audit, s.files] {
+        h.u64(a.start);
+        h.u64(a.sectors);
+    }
+    h.u64(crate::audit::boot_id());
+    Ok(h.finish())
+}
+
+/// Arm writes for this boot. Needs a consumed mount approval.
+pub fn arm(grant: Grant, device_id: &[u8; 20]) -> Result<(), &'static str> {
+    if !cfg!(feature = "qemu") || !crate::virtio_blk::is_bound() {
+        return Err("write guard medium rejected");
+    }
+    if !crate::virtio_blk::flush_negotiated() {
+        return Err("write guard disk has no flush");
+    }
+    let want = mount_digest(device_id, crate::virtio_blk::capacity_sectors())?;
+    grant.check(Purpose::Mount, &want)?;
+    let mut s = STATE.lock();
+    if s.sealed {
+        return Err("write guard sealed");
+    }
+    s.armed = true;
+    Ok(())
+}
+
+/// Return to deny-all for the rest of the boot.
+pub fn seal() {
+    let mut s = STATE.lock();
+    s.armed = false;
+    s.sealed = true;
+}
+
+pub fn is_armed() -> bool {
+    let s = STATE.lock();
+    s.ready && s.armed
+}
+
+/// True only inside one writable area while armed.
+pub fn allow_write(lba: u64, len: u64) -> bool {
+    let s = STATE.lock();
+    s.ready && s.armed && (s.audit.contains(lba, len) || s.files.contains(lba, len))
+}
+
+/// True only inside the area that `writer` owns.
+pub fn allow_writer(writer: Writer, lba: u64, len: u64) -> bool {
+    let s = STATE.lock();
+    let area = match writer {
+        Writer::Audit => s.audit,
+        Writer::Files => s.files,
+    };
+    s.ready && s.armed && area.contains(lba, len)
+}
+
+pub fn count_denied() {
+    STATE.lock().denied += 1;
+}
+
+pub fn denied_count() -> u64 {
+    STATE.lock().denied
 }

@@ -2,200 +2,227 @@
 
 //! Kernel input router.
 //!
-//! Approval tokens are issued only from real keyboard input. Shell text,
-//! agent output, and serial input never mint a token (`security.md` §5,
-//! T-04, C-3).
+//! The only source of key events is the PS/2 driver, a private child of
+//! this module. No function accepts a key from a caller. The router sees
+//! each key before any agent work runs, and no key reaches the agent.
 //!
-//! Key codes are USB HID boot-protocol usage IDs. The integrator feeds
-//! keyboard reports here before any app or AI sees them.
-//!
-//! `kernel_main` does not call this module.
+//! Enter approves. Esc denies. Left Ctrl + Right Ctrl + Esc trips the
+//! kill switch. `u` asks for undo, which then needs its own approval.
 
 #![allow(dead_code)]
 
-use core::sync::atomic::{AtomicBool, Ordering};
+#[path = "ps2.rs"]
+mod ps2;
 
-use crate::sha256::DIGEST_LEN;
+use crate::audit::{self, AuditKind, FLAG_DENIED, reason};
+use crate::sha512::DIGEST_LEN;
+use crate::sync::SpinLock;
 
-/// HID usage: Enter. Approve key on the kernel path.
-pub const KEY_ENTER: u32 = 0x28;
-/// HID usage: Escape.
-pub const KEY_ESC: u32 = 0x29;
-/// HID usage: Left Control.
-pub const KEY_LEFT_CTRL: u32 = 0xe0;
-/// HID usage: Right Control.
-pub const KEY_RIGHT_CTRL: u32 = 0xe4;
+const SC_ESC: u8 = 0x01;
+const SC_U: u8 = 0x16;
+const SC_ENTER: u8 = 0x1c;
+const SC_CTRL: u8 = 0x1d;
 
-/// Where a key event claims to come from.
-#[repr(u32)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KeySource {
-    Keyboard = 1,
-    Shell = 2,
-    Agent = 3,
-    Serial = 4,
+const LCTRL: u8 = 1;
+const RCTRL: u8 = 2;
+const ESC: u8 = 4;
+const ENTER: u8 = 8;
+const UNDO: u8 = 16;
+const CHORD: u8 = LCTRL | RCTRL | ESC;
+
+/// Bytes read per poll, so a flood cannot hold the CPU.
+const BURST: usize = 32;
+/// Audit records for foreign input per boot.
+const FOREIGN_LOG_MAX: u64 = 8;
+
+#[cfg(feature = "qemu")]
+const SERIAL_KILL: &[u8] = b"\x18KILL\x18";
+
+struct Router {
+    ready: bool,
+    tried: bool,
+    held: u8,
+    extended: bool,
+    skip: u8,
+    undo: bool,
+    /// Key presses seen. Tests use it to know that a key arrived.
+    presses: u64,
+    serial_at: usize,
+    foreign: u64,
+    foreign_logged: u64,
 }
 
-/// One key event delivered to the router.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct KeyEvent {
-    pub source: KeySource,
-    pub code: u32,
-    pub pressed: u32,
-}
+static ROUTER: SpinLock<Router> = SpinLock::new(Router {
+    ready: false, tried: false, held: 0, extended: false, skip: 0, undo: false,
+    presses: 0, serial_at: 0, foreign: 0, foreign_logged: 0,
+});
 
-/// Approve / deny / kill as seen by the router.
-#[repr(u32)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RouterAction {
-    None = 0,
-    Approve = 1,
-    Deny = 2,
-    Kill = 3,
-}
-
-static INSTALLED: AtomicBool = AtomicBool::new(false);
-static LOCK: AtomicBool = AtomicBool::new(false);
-static mut LEFT_CTRL: bool = false;
-static mut RIGHT_CTRL: bool = false;
-static mut ESC: bool = false;
-static mut CHORD_ARMED: bool = true;
-static mut PENDING: bool = false;
-static mut PENDING_DIGEST: [u8; DIGEST_LEN] = [0; DIGEST_LEN];
-static mut PENDING_COMMAND: u64 = 0;
-
-struct Guard;
-
-impl Drop for Guard {
-    fn drop(&mut self) {
-        LOCK.store(false, Ordering::Release);
-    }
-}
-
-fn lock() -> Guard {
-    while LOCK
-        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        core::hint::spin_loop();
-    }
-    Guard
-}
-
-/// Install the router. Fail closed until this returns.
 pub fn init() -> Result<(), &'static str> {
-    let _guard = lock();
-    unsafe {
-        LEFT_CTRL = false;
-        RIGHT_CTRL = false;
-        ESC = false;
-        CHORD_ARMED = true;
-        PENDING = false;
-        PENDING_DIGEST = [0; DIGEST_LEN];
-        PENDING_COMMAND = 0;
+    let mut r = ROUTER.lock();
+    if r.tried {
+        return Err("input router already installed");
     }
-    INSTALLED.store(true, Ordering::Release);
+    r.tried = true;
+    ps2::init()?;
+    r.ready = true;
     Ok(())
 }
 
-/// Arm the next keyboard approve/deny against a frozen action digest.
-pub fn arm_pending(digest: [u8; DIGEST_LEN], command_id: u64) -> Result<(), &'static str> {
-    if !INSTALLED.load(Ordering::Acquire) {
-        return Err("input router is not installed");
-    }
-    if crate::killswitch::is_tripped() {
-        return Err("kill switch tripped");
-    }
-    let _guard = lock();
-    unsafe {
-        PENDING = true;
-        PENDING_DIGEST = digest;
-        PENDING_COMMAND = command_id;
-    }
-    Ok(())
+pub fn keyboard_ready() -> bool {
+    ROUTER.lock().ready
 }
 
-/// Drop a pending approval prompt.
-pub fn clear_pending() {
-    let _guard = lock();
-    unsafe {
-        PENDING = false;
-        PENDING_DIGEST = [0; DIGEST_LEN];
-        PENDING_COMMAND = 0;
-    }
+pub fn presses() -> u64 {
+    ROUTER.lock().presses
 }
 
-fn chord_down() -> bool {
-    unsafe { LEFT_CTRL && RIGHT_CTRL && ESC }
+pub fn any_held() -> bool {
+    ROUTER.lock().held != 0
 }
 
-/// Handle one key. Non-keyboard sources never approve.
-pub fn on_key(event: KeyEvent) -> RouterAction {
-    if !INSTALLED.load(Ordering::Acquire) {
-        return RouterAction::None;
-    }
-    if !may_mint(event.source) {
-        return RouterAction::None;
-    }
-    let pressed = event.pressed != 0;
-    let _guard = lock();
-    unsafe {
-        match event.code {
-            KEY_LEFT_CTRL => LEFT_CTRL = pressed,
-            KEY_RIGHT_CTRL => RIGHT_CTRL = pressed,
-            KEY_ESC => ESC = pressed,
+pub fn foreign_count() -> u64 {
+    ROUTER.lock().foreign
+}
+
+enum Action {
+    None,
+    Approve,
+    Deny,
+    Kill,
+}
+
+impl Router {
+    fn decode(&mut self, code: u8) -> Action {
+        if self.skip > 0 {
+            self.skip -= 1;
+            return Action::None;
+        }
+        match code {
+            0xe0 => {
+                self.extended = true;
+                return Action::None;
+            }
+            0xe1 => {
+                // Pause sends a five-byte tail with a false Ctrl code.
+                self.skip = 5;
+                return Action::None;
+            }
             _ => {}
         }
-        if !LEFT_CTRL || !RIGHT_CTRL || !ESC {
-            CHORD_ARMED = true;
+        let ext = core::mem::replace(&mut self.extended, false);
+        let key = match (ext, code & 0x7f) {
+            (false, SC_CTRL) => LCTRL,
+            (true, SC_CTRL) => RCTRL,
+            (false, SC_ESC) => ESC,
+            (false, SC_ENTER) => ENTER,
+            (false, SC_U) => UNDO,
+            _ => 0,
+        };
+        if code & 0x80 != 0 {
+            self.held &= !key;
+            return Action::None;
         }
-        if CHORD_ARMED && chord_down() && pressed {
-            CHORD_ARMED = false;
-            PENDING = false;
-            drop(_guard);
-            let _ = crate::killswitch::trip();
-            return RouterAction::Kill;
+        // Auto-repeat of a held key is not a new press.
+        if self.held & key != 0 {
+            return Action::None;
         }
-        if !pressed {
-            return RouterAction::None;
+        self.held |= key;
+        self.presses += 1;
+        if self.held & CHORD == CHORD {
+            self.undo = false;
+            return Action::Kill;
         }
-        if event.code == KEY_ENTER && PENDING {
-            let digest = PENDING_DIGEST;
-            let command_id = PENDING_COMMAND;
-            PENDING = false;
-            drop(_guard);
-            crate::approval::arm_keyboard_mint();
-            return match crate::approval::mint(digest, command_id, 0) {
-                Ok(_) => {
-                    let mut record = crate::audit::AuditRecord::empty();
-                    record.kind = crate::audit::AuditKind::Approval as u32;
-                    record.command_id = command_id;
-                    record.digest = digest;
-                    let _ = crate::audit::append(&record);
-                    RouterAction::Approve
-                }
-                Err(_) => RouterAction::None,
-            };
+        if self.held & (LCTRL | RCTRL) != 0 {
+            return Action::None;
         }
-        if event.code == KEY_ESC && PENDING && !(LEFT_CTRL && RIGHT_CTRL) {
-            let digest = PENDING_DIGEST;
-            let command_id = PENDING_COMMAND;
-            PENDING = false;
-            drop(_guard);
-            let mut record = crate::audit::AuditRecord::empty();
-            record.kind = crate::audit::AuditKind::Approval as u32;
-            record.flags = crate::audit::FLAG_DENIED;
-            record.command_id = command_id;
-            record.digest = digest;
-            let _ = crate::audit::append(&record);
-            return RouterAction::Deny;
+        match key {
+            ENTER => Action::Approve,
+            ESC => Action::Deny,
+            UNDO => {
+                self.undo = true;
+                Action::None
+            }
+            _ => Action::None,
         }
     }
-    RouterAction::None
+
+    #[cfg(feature = "qemu")]
+    fn serial(&mut self) {
+        for _ in 0..BURST {
+            let Some(b) = crate::uart::com1_rx() else { break };
+            if b == SERIAL_KILL[self.serial_at] {
+                self.serial_at += 1;
+                if self.serial_at == SERIAL_KILL.len() {
+                    self.serial_at = 0;
+                    self.undo = false;
+                    crate::killswitch::trip(crate::killswitch::Source::Serial);
+                }
+                continue;
+            }
+            self.foreign += self.serial_at as u64;
+            if b == SERIAL_KILL[0] {
+                self.serial_at = 1;
+            } else {
+                self.serial_at = 0;
+                self.foreign += 1;
+            }
+        }
+    }
+
+    fn drain(&mut self, decide: bool) {
+        if !self.ready {
+            return;
+        }
+        for _ in 0..BURST {
+            let Some(code) = ps2::read() else { break };
+            match self.decode(code) {
+                Action::Kill => crate::killswitch::trip(crate::killswitch::Source::Keyboard),
+                Action::Approve if decide => {
+                    super::decide(true);
+                }
+                Action::Deny if decide => {
+                    super::decide(false);
+                }
+                _ => {}
+            }
+        }
+        #[cfg(feature = "qemu")]
+        self.serial();
+    }
 }
 
-/// True only for [`KeySource::Keyboard`].
-pub const fn may_mint(source: KeySource) -> bool {
-    matches!(source, KeySource::Keyboard)
+/// Read pending input. Safe in IRQ context.
+pub fn poll_irq() {
+    ROUTER.lock().drain(true);
+}
+
+/// Read pending input and write the deferred audit records.
+pub fn poll() {
+    let log = {
+        let mut r = ROUTER.lock();
+        r.drain(true);
+        if r.foreign > r.foreign_logged {
+            let first = r.foreign_logged;
+            r.foreign_logged = r.foreign;
+            first < FOREIGN_LOG_MAX
+        } else {
+            false
+        }
+    };
+    if log {
+        let _ = audit::event(AuditKind::Input, FLAG_DENIED, 0, &[0; DIGEST_LEN], reason::FOREIGN_INPUT);
+    }
+    super::settle();
+}
+
+/// Consume keys typed before a prompt. The kill chord still works.
+pub(super) fn flush_typeahead() {
+    let mut r = ROUTER.lock();
+    r.drain(false);
+    r.undo = false;
+}
+
+/// True once after the human pressed `u`.
+pub fn take_undo() -> bool {
+    core::mem::replace(&mut ROUTER.lock().undo, false)
 }

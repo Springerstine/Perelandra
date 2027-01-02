@@ -8,7 +8,7 @@
 //! of the FPU state, executes `xsave64`/`xrstor64`, and checks a
 //! save/restore round trip.
 //!
-//! Architect §4: eager XSAVE/XRSTOR per user thread on each switch; the
+//! The scheduler does eager XSAVE/XRSTOR per user thread on each switch; the
 //! area is sized by CPUID leaf 0xD; the kernel stays SIMD-free.
 //!
 //! `kernel_main` calls [`init`] after `avx::init`. IDT vectors 7 and 19

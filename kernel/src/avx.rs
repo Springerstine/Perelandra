@@ -2,8 +2,8 @@
 
 //! Enable AVX2 on the BSP.
 //!
-//! Architect §4, day 5: check CPUID for XSAVE, AVX, and AVX2, set
-//! CR4.OSXSAVE, then XSETBV XCR0 bits 0–2. The APs do this on day 7.
+//! Check CPUID for XSAVE, AVX, and AVX2, set
+//! CR4.OSXSAVE, then XSETBV XCR0 bits 0–2. Each AP does the same in `smp`.
 //! The kernel stays SIMD-free; this only turns the CPU state on.
 
 use core::arch::x86_64::__cpuid_count;
