@@ -7,10 +7,17 @@ description: Use when you start, update, review, or merge a pull request. Covers
 
 ## Start
 
-1. Start from the current default branch.
-2. Check for open pull requests in the repository.
-3. If an earlier pull request is not merged, do not start new work on top of it.
-4. Never stack a new pull request on an unmerged pull request.
+1. Check for open pull requests in the repository.
+2. Wait until the earlier pull request merges before you start the next slice.
+3. Start from the current `main`. Never stack work on an unmerged pull request.
+4. Open one pull request for each slice. A larger slice is acceptable if it keeps one focus.
+
+## History
+
+- Never force-push. Never rewrite pushed history. Do not rebase a pushed branch.
+- Update a pushed branch with a merge commit.
+- Before each push to an existing remote branch, run `git merge-base --is-ancestor $(git rev-parse origin/<branch>) HEAD`. Stop if it fails.
+- Do not delete a branch without the owner's OK.
 
 ## Review routing
 
@@ -18,7 +25,9 @@ description: Use when you start, update, review, or merge a pull request. Covers
 - Send changes to an interface, a module boundary, or an ADR to Dev Architect.
 - A docs-only pull request goes to Dev Security alone. An ADR or architecture document goes to Dev Architect.
 - Dev Tech Lead checks small, low-risk pull requests.
-- Batch fixes into one commit per review round.
+- Do not use Copilot review or VS Code AI review.
+- Do not reduce review because the model is stronger or the slice is larger.
+- Batch fixes into one commit per review round. Put each test or grader fix in its own commit.
 
 ## Exact head
 
@@ -27,10 +36,5 @@ description: Use when you start, update, review, or merge a pull request. Covers
 
 ## Merge rules
 
-- Do not merge until the required reviews pass on the exact head SHA.
-- BranchLore and woodbetween: merge only with Zachary Springer's explicit OK.
-- Meldilorn, Perelandra, and Hobbies: merge after the required reviews pass on the exact head SHA.
-- Compass Meridian: CM CTO owns the merge. No merge without Zachary Springer's OK through CM CTO.
-- Any other repository: ask Dev Tech Lead for the merge rule before you merge.
-- Do not force-push. Do not rewrite pushed history. Do not delete a branch without the owner's OK.
+- Merge only after the required reviews pass on the exact head SHA.
 - Do not use or wait for GitHub CI as a merge gate.
